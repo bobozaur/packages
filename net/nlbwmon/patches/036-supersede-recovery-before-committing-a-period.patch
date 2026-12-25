@@ -1,0 +1,147 @@
+Subject: [PATCH] Publish recovery counters before replacing a stored period
+
+Startup prefers the temporary snapshot. Replace an existing snapshot
+before publishing newer totals and retire it only after successful
+persistence. Use this sequence on rollover, periodic and manual commit
+and shutdown, including when a late mount requires merging an old file.
+
+--- a/database.h
++++ b/database.h
+@@ -107,6 +107,7 @@
+ 
+ int database_save(struct dbhandle *h, const char *path, uint32_t timestamp,
+                   bool compress);
++int database_commit(struct dbhandle *h);
+ 
+ int database_load(struct dbhandle *h, const char *path, uint32_t timestamp);
+ int database_validate(const char *path, uint32_t timestamp, uint32_t max_entries);
+--- a/database.c
++++ b/database.c
+@@ -652,6 +652,40 @@
+ 	return err;
+ }
+ 
++int
++database_commit(struct dbhandle *h)
++{
++	uint32_t timestamp = db_timestamp(h->db);
++	char recovery[PATH_MAX];
++	bool compress = false;
++	int pending, err;
++
++	/* A late mount can expose a period after accounting has started.
++	 * Include its counters in both copies before publishing either. */
++	if (h->pristine) {
++		err = database_load(h, opt.db.directory, timestamp);
++		if (err && err != -ENOENT)
++			return err;
++	}
++
++	/* Startup prefers 0.db. Supersede an older recovery file first so
++	 * a crash between the persistent rename and unlink cannot undo it.
++	 * Leave the snapshot available on any persistence failure. */
++	pending = database_path(opt.tempdir, 0, recovery, sizeof(recovery), &compress);
++	if (pending < 0)
++		return pending;
++	if (pending) {
++		err = database_save(h, opt.tempdir, 0, compress);
++		if (err)
++			return err;
++	}
++
++	err = database_save(h, opt.db.directory, timestamp, opt.db.compress);
++	if (!err && pending && unlink(recovery) && errno != ENOENT)
++		err = -errno;
++	return err;
++}
++
+ uint32_t
+ database_retention_cutoff(void)
+ {
+@@ -714,7 +748,7 @@
+ 	int err;
+ 
+ 	if (next_ts > curr_ts) {
+-		err = database_save(h, opt.db.directory, curr_ts, opt.db.compress);
++		err = database_commit(h);
+ 
+ 		if (err)
+ 			return err;
+--- a/nlbwmon.c
++++ b/nlbwmon.c
+@@ -83,25 +83,7 @@
+ 
+ static int save_persistent(void)
+ {
+-	/* Refresh or a conntrack event owns rollover. Until then these
+-	 * counters still belong to the handle's original interval. */
+-	uint32_t timestamp = db_timestamp(gdbh->db);
+-	int err;
+-
+-	err = database_save(gdbh, opt.db.directory, timestamp, opt.db.compress);
+-
+-	if (err == -EEXIST) {
+-		fprintf(stderr, "Existing database found, merging values\n");
+-
+-		err = database_load(gdbh, opt.db.directory, timestamp);
+-
+-		if (err) {
+-			fprintf(stderr, "Unable to load existing database: %s\n",
+-			        strerror(-err));
+-			return err;
+-		}
+-		err = database_save(gdbh, opt.db.directory, timestamp, opt.db.compress);
+-	}
++	int err = database_commit(gdbh);
+ 
+ 	if (err) {
+ 		fprintf(stderr, "Unable to save database: %s\n",
+@@ -121,18 +103,11 @@
+ 
+ static int handle_shutdown(int sig)
+ {
+-	char path[256];
+ 	int err, temp_err;
+ 
+ 	err = save_persistent();
+ 
+-	if (sig == SIGTERM && !err) {
+-		snprintf(path, sizeof(path), "%s/0.db", opt.tempdir);
+-		unlink(path);
+-		snprintf(path, sizeof(path), "%s/0.db.gz", opt.tempdir);
+-		unlink(path);
+-	}
+-	else {
++	if (sig != SIGTERM || err) {
+ 		temp_err = database_save(gdbh, opt.tempdir, 0, false);
+ 		if (temp_err) {
+ 			fprintf(stderr, "Unable to save recovery database: %s\n",
+--- a/socket.c
++++ b/socket.c
+@@ -156,11 +156,10 @@
+ static int
+ handle_commit(int sock, const char *arg)
+ {
+-	uint32_t timestamp = db_timestamp(gdbh->db);
+ 	char buf[128];
+ 	int err, len;
+ 
+-	err = database_save(gdbh, opt.db.directory, timestamp, opt.db.compress);
++	err = database_commit(gdbh);
+ 	len = snprintf(buf, sizeof(buf), "%d %s", -err,
+ 	               err ? strerror(-err) : "ok");
+ 
+--- a/README.md
++++ b/README.md
+@@ -130,7 +130,10 @@
+ allowed. Select a period to read with the -t option.
+ 
+ #### commit
+-Write data stored in memory to database file.  Use just before a reboot for example.
++Write the live counters to their accounting period. If a temporary recovery
++snapshot exists, the daemon updates it before publishing the period and
++removes it after a successful commit. A failed recovery update blocks the
++commit so a restart cannot restore an older snapshot over newer totals.
+ 
+ ## Use this repository as a package feed:
+ 
