@@ -1,0 +1,86 @@
+Subject: [PATCH] database: remember unmerged increments across restart
+
+Temporary snapshots taken before a volume appears must still be merged
+with its period after restart. Mark them in the temporary header only.
+Refresh the marker along with the counters at commit, and allow rollover
+when the only failure is removing an identical temporary copy.
+
+--- a/database.c
++++ b/database.c
+@@ -42,6 +42,9 @@
+ 
+ struct dbhandle *gdbh = NULL;
+ 
++/* Only in the temporary 0.db header. YYYYMMDD never uses this bit. */
++#define RECOVERY_UNMERGED (1U << 31)
++
+ static int
+ database_cmp_index(const void *k1, const void *k2, void *ptr)
+ {
+@@ -425,6 +428,8 @@
+ 	 * belong to this period if the daemon restarts after a boundary. */
+ 	if (timestamp)
+ 		h->db->timestamp = htobe32(timestamp);
++	else if (h->pristine)
++		h->db->timestamp |= htobe32(RECOVERY_UNMERGED);
+ 	err = compress ? database_save_gzip(h, fd) : database_save_plain(h, fd);
+ 	h->db->timestamp = old_timestamp;
+ 	if (!err && fsync(fd))
+@@ -643,9 +648,11 @@
+ 		database_insert(h, &staged->db->records[i]);
+ 	/* Legacy recovery files stored zero. Keep the initialized period for
+ 	 * those; newer snapshots include the original counter timestamp. */
++	h->pristine = !timestamp && (db_timestamp(staged->db) & RECOVERY_UNMERGED);
++	if (h->pristine)
++		staged->db->timestamp &= ~htobe32(RECOVERY_UNMERGED);
+ 	if (staged->db->timestamp)
+ 		h->db->timestamp = staged->db->timestamp;
+-	h->pristine = false;
+ out:
+ 	if (staged)
+ 		database_free(staged);
+@@ -675,14 +682,29 @@
+ 	if (pending < 0)
+ 		return pending;
+ 	if (pending) {
+-		err = database_save(h, opt.tempdir, 0, compress);
++		/* Even a newly created period will contain these counters after
++		 * rename. Recovery after that point must never add them twice. */
++		struct dbhandle snapshot = *h;
++
++		snapshot.pristine = false;
++		err = database_save(&snapshot, opt.tempdir, 0, compress);
+ 		if (err)
+ 			return err;
+ 	}
+ 
+ 	err = database_save(h, opt.db.directory, timestamp, opt.db.compress);
++	if (err && pending && h->pristine) {
++		/* No publication. A mount appearing before restart may still
++		 * contain a different base for these increments. */
++		int ret = database_save(h, opt.tempdir, 0, compress);
++
++		if (ret)
++			fprintf(stderr, "Unable to mark unmerged recovery: %s\n", strerror(-ret));
++	}
++	/* Both copies are current. Cleanup failure must not hold traffic
++	 * in the previous accounting period after a successful commit. */
+ 	if (!err && pending && unlink(recovery) && errno != ENOENT)
+-		err = -errno;
++		fprintf(stderr, "Unable to remove %s: %s\n", recovery, strerror(errno));
+ 	return err;
+ }
+ 
+--- a/README.md
++++ b/README.md
+@@ -134,6 +134,10 @@
+ snapshot exists, the daemon updates it before publishing the period and
+ removes it after a successful commit. A failed recovery update blocks the
+ commit so a restart cannot restore an older snapshot over newer totals.
++Temporary snapshots distinguish new increments awaiting a late-mounted
++database from complete totals. Persistent database files are unchanged.
++After a successful write, failure to remove an identical temporary copy
++is logged and the next accounting period may start normally.
+ 
+ ## Use this repository as a package feed:
+ 
