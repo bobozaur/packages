@@ -157,6 +157,23 @@ assert changed(events) and s['config']['wireless.radio0.disabled'] == '1'
 s, events = invoke(s, 'start', 'manual')
 assert s['config']['wireless.radio0.disabled'] == '0'
 
+# A cron dispatch can be waiting on the same lock as Start. Once the
+# installed retry is canceled it cannot act as a fresh Stop request.
+for start in ('manual', 'entry:night'):
+    for clients in (False, True):
+        s = fixture(now='1 21:50', clients=True); entry(s)
+        s, _ = invoke(s, 'stop', 'manual')
+        s, _ = invoke(s, 'stop', 'entry:night')
+        assert s['crontab'].count('recheck') == 2
+        s['now'] = '1 22:00'
+        s, _ = invoke(s, 'start', start)
+        assert 'recheck' not in s['crontab']
+        s['clients'] = fixture(clients=clients)['clients']
+        for owner in ('manual', 'entry:night'):
+            s, events = invoke(s, 'recheck', owner)
+            assert not changed(events) and 'recheck' not in s['crontab']
+            assert not any(e[0] == 'ucode' for e in events)
+
 s = fixture(enabled='0'); entry(s, name='cfg001abc')
 s['crontab'] = (f'*/10 * * * * {SCRIPT} recheck\n'
                 f'*/10 * * * * /bin/nice -n 19 {SCRIPT} recheck manual\n')

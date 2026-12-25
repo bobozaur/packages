@@ -518,7 +518,7 @@ _cleanup()
 # MAIN
 ###############################################################################
 main() {
-    local status
+    local status current remaining
 
     LOGGING=$(_uci_get_value "${GLOBAL}.logging") || _exit 1
     _log "info" "${SCRIPT}" "$@"
@@ -526,6 +526,14 @@ main() {
     # Unlock exactly once, after acquisition. Keep the inode for queued owners.
     trap _cleanup EXIT
     trap '_exit 1' HUP INT TERM
+
+    # Cron may already have dispatched this retry when Start canceled it.
+    # Use the same exact owner match as removal, under the same lock.
+    if [ "$1" = recheck ] && [ -n "$2" ]; then
+        current=$(_crontab_read) || _exit 1
+        remaining=$(printf '%s\n' "$current" | _crontab_filter "" "" recheck "$2") || _exit 1
+        [ "$remaining" != "$current" ] || _exit 0
+    fi
 
     case "$1" in
         cron-only)
