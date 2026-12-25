@@ -15,6 +15,7 @@ build() {
 	json_load "$1" || return 1
 	option_builder build "$OPENVPN_BOOLS" bool
 	option_builder build "$OPENVPN_PARAMS_STRING" string
+	option_builder build "$OPENVPN_PARAMS_FILE" file
 	option_builder build "$OPENVPN_LIST" list
 }
 
@@ -39,4 +40,11 @@ tls-groups E:F' ]
 build '{"disable_dco":true,"data_ciphers":["AES-256-GCM:AES-128-GCM"],"route":[]}' || exit 1
 [ "$exec_params" = 'disable-dco
 data-ciphers AES-256-GCM:AES-128-GCM' ]
+build '{"ccd_exclusive":true,"client_config_dir":"/tmp","tmp_dir":"/tmp","tls_export_cert":"/tmp","capath":"/tmp","chroot":"/tmp"}' || exit 1
+[ "$exec_params" = "ccd-exclusive
+capath '/tmp'
+chroot '/tmp'
+client-config-dir '/tmp'
+tls-export-cert '/tmp'
+tmp-dir '/tmp'" ]
 echo 'OpenVPN option generation passed'

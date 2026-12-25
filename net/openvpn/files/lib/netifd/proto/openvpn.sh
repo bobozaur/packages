@@ -80,10 +80,16 @@ option_builder() {
 							;;
 					esac
 					json_get_var v "$f"
-					[ -f "$v" ] || continue
+					[ -n "$v" ] || continue
 					case "$f" in
-						auth_user_pass_verify) openvpn_option "auth-user-pass-verify '$v' via-file" ;;
-						*) openvpn_option "${f//_/-} '$v'" ;;
+						# OpenVPN resolves directories relative to --cd and
+						# reports invalid paths. Never silently omit them.
+						capath|chroot|client_config_dir|tls_export_cert|tmp_dir)
+							openvpn_option "${f//_/-} '$v'" ;;
+						auth_user_pass_verify)
+							[ -f "$v" ] && openvpn_option "auth-user-pass-verify '$v' via-file" ;;
+						*)
+							[ -f "$v" ] && openvpn_option "${f//_/-} '$v'" ;;
 					esac
 					;;
 				list)
@@ -159,7 +165,7 @@ proto_openvpn_init_config() {
 proto_openvpn_setup() {
 	local config="$1"
 	local conf_file="/var/run/openvpn.$config.conf"
-	local exec_params cd_dir cp_file auth_file script_security
+	local exec_params cd_dir cp_file auth_file script_security tmp_dir
 
 	exec_params=
 
@@ -175,7 +181,8 @@ proto_openvpn_setup() {
 	openvpn_option "cd '$cd_dir'"
 	openvpn_option "status /var/run/openvpn.$config.status"
 	openvpn_option "syslog openvpn_$config"
-	openvpn_option "tmp-dir /tmp"
+	json_get_var tmp_dir tmp_dir
+	[ -n "$tmp_dir" ] || openvpn_option "tmp-dir /tmp"
 
 	json_get_var ALLOW_DEPRECATED allow_deprecated
 	[ -z "$ALLOW_DEPRECATED" ] && ALLOW_DEPRECATED=0
