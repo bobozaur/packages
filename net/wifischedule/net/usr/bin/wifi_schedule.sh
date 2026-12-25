@@ -26,6 +26,7 @@ PACKAGE="wifi_schedule"
 GLOBAL="${PACKAGE}.@global[0]"
 LOCKFILE="/tmp/${PACKAGE}.lock"
 LOGGING=0 #default is off
+snapshot=
 
 
 # Converts the result of arithmetic expansion to a normal command return code
@@ -59,7 +60,14 @@ _exit()
     exit "$1"
 }
 
-_uci_get_value_raw() { uci get "$1" 2> /dev/null ;}
+_uci_get_value_raw()
+{
+    if [ -n "$snapshot" ]; then
+        uci -c "$snapshot" -C "$snapshot" get "$snapshot_name.${1#*.}" 2>/dev/null
+    else
+        uci get "$1" 2>/dev/null
+    fi
+}
 
 _uci_get_value()
 {
@@ -86,8 +94,16 @@ _cfg_global_is_unload_modules_enabled()
 
 _cfg_load_entries()
 {
-    local config
-    config=$(uci show "${PACKAGE}") || return 1
+    local config data
+    # Export once: rpcd may replace the schedule while a retry resolves its
+    # owner. Keep anonymous positions and read all policy from that revision.
+    # Give the copy a distinct name so UCI won't replay live saved changes.
+    snapshot=$(mktemp -d "${TMPDIR:-/tmp}/wifi_schedule.XXXXXX") || return 1
+    snapshot_name="wifi_schedule_${snapshot##*.}"
+    data=$(uci -N export "$PACKAGE") || return 1
+    printf '%s\n' "$data" > "$snapshot/$snapshot_name" || return 1
+    config=$(uci -c "$snapshot" -C "$snapshot" show "$snapshot_name" |
+        sed "s/^${snapshot_name}\\./${PACKAGE}./") || return 1
     # Keep explicit names distinct from UCI's generated names. Both the
     # latter and @entry positions can be reused after a section is deleted.
     set -f
@@ -182,14 +198,19 @@ _crontab_filter()
         }
         {
             remove = 0
-            if ($0 !~ /^[[:space:]]*(#|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*=)/)
-                for (i = 6; i <= NF; i++)
-                    if ($i == script) {
-                        matches = 1
-                        for (j = 1; j <= count; j++)
-                            if ($(i + j) != wanted[j]) matches = 0
-                        if (matches) remove = 1
-                    }
+            i = ($6 == "/bin/nice" && $7 == "-n" && $8 == "19") ? 9 : 6
+            # Only retries were ever generated without a final owner.
+            retry = ($1 ~ /^\*\/[0-9]+$/ && $2 == "*" && $5 == "*" &&
+                     $(i + 1) == "recheck")
+            boundary = (i == 6 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+                        $(i + 1) ~ /^(start|stop|forcestop)$/)
+            if ($3 == "*" && $4 == "*" && $i == script &&
+                ((retry && NF == i + 1) || ((retry || boundary) && NF == i + 2 &&
+                 $NF ~ /^(entry:[A-Za-z0-9_]+|anonymous:[0-9]+:[0-9a-f]+|@entry\[[0-9]+\]|[A-Za-z0-9_]+)$/))) {
+                remove = 1
+                for (j = 1; j <= count; j++)
+                    if ($(i + j) != wanted[j]) remove = 0
+            }
             if (!remove || (preserve == "preserve_rechecks" && NF >= 8 &&
                 $(NF - 2) == script && $(NF - 1) == "recheck" &&
                 ($NF == "manual" || owned[$NF] ||
@@ -534,6 +555,7 @@ usage()
 # shellcheck disable=SC2317
 _cleanup()
 {
+    [ -z "$snapshot" ] || rm -rf "$snapshot"
     lock -u "${LOCKFILE}"
 }
 

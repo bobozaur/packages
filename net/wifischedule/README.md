@@ -29,16 +29,20 @@ weekday; its stop occurs the following day, including Sunday-to-Monday rollover.
 Times may use one or two digits for hours and minutes. If start and stop time are
 equal, the entry is a stop-only event and does not create an allow window.
 
-Scheduled jobs recheck the current global setting, entry and force policy before
-acting. Deleted or disabled entries cannot act through an old cron job. Force
-overrides associated clients, not another active allow window. Manual Start,
+Each scheduled job reads the global setting, entries and force policy from
+one UCI snapshot after taking the scheduler lock. A concurrent edit takes
+effect on the next invocation. A job that finds its entry deleted or disabled
+skips the action. Force overrides associated clients while respecting every
+active allow window. Manual Start,
 Stop and ForceStop commands remain available with scheduling disabled; a pending
 manual graceful stop retains that ownership when it rechecks.
 
 Package upgrades rebuild cron jobs using current section identities without
 changing radio state. Startup also refreshes jobs restored by sysupgrade
-before applying the current time window. A failed schedule conversion leaves
-the previous table in place. Named entries and manual stops retain their pending
+before applying the current time window. The scheduler replaces only matching
+job formats. A failed conversion or a short write leaves the previous table
+in place. A failure notifying cron can happen after publication; check the
+installed table before retrying. Named entries and manual stops retain their pending
 rechecks. Jobs for anonymous entries expire when the schedule configuration
 changes, since deleting an entry can reuse its position. Rebuild jobs with
 `wifi_schedule.sh cron-only` after editing UCI directly. Legacy retries

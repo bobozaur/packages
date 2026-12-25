@@ -12,9 +12,18 @@ with (root / 'events.jsonl').open('a') as stream:
     stream.write(json.dumps([command, *args]) + '\n')
 
 if command == 'uci':
+    if args[0] == '-N':
+        args = args[1:]
+    if args[0] == '-c':
+        assert args[2:4] == ['-C', args[1]]
+        saved = Path(args[1]) / args[5].split('.')[0]
+        state = json.loads(saved.read_text())
+        args = [args[4], args[5].replace(saved.name, 'wifi_schedule', 1)]
     if args[0] == '-X':
         args = args[1:]
-    if args[0] == 'get':
+    if args[0] == 'export':
+        print(json.dumps({key: state[key] for key in ('config', 'entries')}, sort_keys=True))
+    elif args[0] == 'get':
         value = state['config'].get(args[1])
         if value is None:
             sys.exit(1)
@@ -33,6 +42,11 @@ if command == 'uci':
         state['config'][key] = value
     elif args[0] != 'commit':
         raise AssertionError(args)
+    if args[0] in ('export', 'show') and 'replace_after_read' in state:
+        replacement = state.pop('replace_after_read')
+        for key in ('config', 'entries'):
+            state[key] = replacement[key]
+        (root / 'state.json').write_text(json.dumps(state))
 elif command == 'date':
     assert args == ['+%w %H:%M'], args
     print(state['now'])

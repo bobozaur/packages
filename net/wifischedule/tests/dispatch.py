@@ -18,7 +18,7 @@ for command in ('uci', 'date', 'crontab', 'iwinfo', 'lock', 'service', 'logger',
     path = ROOT / 'bin' / command
     if not path.exists():
         path.symlink_to(MOCK)
-env = dict(os.environ, PATH='/state/bin:/usr/bin:/bin')
+env = dict(os.environ, PATH='/state/bin:/usr/bin:/bin', TMPDIR='/state')
 
 
 def fixture(enabled='1', now='1 23:00', clients=False):
@@ -149,9 +149,14 @@ assert not changed(events)
 # hook. The next boundary must work without any configuration change.
 s = fixture(now='1 23:00')
 entry(s, name='@entry[0]')
-s['crontab'] = f'# retained\n5 6 * * 2 {SCRIPT} stop entry:cfg001abc\n'
+unrelated = (f'0 5 * * * test -x {SCRIPT} && echo installed\n'
+             f'0 6 * * * {SCRIPT} start manual && echo manual\n'
+             f'0 6 * * * {SCRIPT} start\n'
+             f'0 6 1 * * {SCRIPT} start manual\n'
+             f'0 7 * * * {SCRIPT} getmodules\n')
+s['crontab'] = f'# retained\n{unrelated}5 6 * * 2 {SCRIPT} stop entry:cfg001abc\n'
 s, events = invoke(s, 'startup')
-assert s['crontab'].startswith('# retained\n') and 'entry:cfg001abc' not in s['crontab']
+assert s['crontab'].startswith('# retained\n' + unrelated) and 'entry:cfg001abc' not in s['crontab']
 origin = next(line.split()[-1] for line in s['crontab'].splitlines() if ' stop ' in line)
 assert origin.startswith('anonymous:0:')
 s['now'] = '2 6:05'
@@ -177,6 +182,12 @@ s, events = invoke(s, 'cron-only')
 assert f'recheck {origin}' in s['crontab']
 replacement = fixture(now='1 12:00', clients=True)
 entry(replacement, name='@entry[0]', force='1')
+# Replace the schedule between resolving a retry's owner and reading its
+# force policy. The running dispatcher must use one consistent revision.
+s['replace_after_read'] = replacement
+concurrent, events = invoke(s, 'recheck', origin)
+assert not changed(events) and f'recheck {origin}' in concurrent['crontab']
+assert concurrent['entries'] == replacement['entries']
 replacement['crontab'] = s['crontab']
 s, events = invoke(replacement, 'cron-only')
 assert f'recheck {origin}' not in s['crontab']
