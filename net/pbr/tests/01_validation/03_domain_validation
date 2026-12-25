@@ -61,6 +61,8 @@ testIsDomainPunycode() {
 	assertTrue "Punycode label, punycode TLD" "is_domain 'xn--e1adjldbbpv.xn--90ais'"
 	assertFalse "Unicode form rejected (deferred)" "is_domain 'пример.бел'"
 	assertFalse "Unicode form rejected (deferred)" "is_domain 'bücher.de'"
+	assertFalse "Non-ASCII single label" "is_domain 'bücher'"
+	assertFalse "Non-ASCII label with punycode TLD" "is_domain 'bücher.xn--p1ai'"
 }
 
 . shunit2
