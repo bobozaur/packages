@@ -58,7 +58,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  }
  
  int get_online_interface_names(const char** dest, int destLen)
-@@ -101,22 +114,45 @@
+@@ -101,22 +114,50 @@
  	return i;
  }
  
@@ -103,21 +103,26 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
 -		state_change(DOWN, pi);
 +	for (int i = 0; i < MAX_NUM_INTERFACES && intf[i].name[0]; i++) {
 +		char names[MAX_IFNAME_LEN], *save, *name;
++		if (intf[i].conf_disabled || intf[i].conf_ignore_ubus)
++			continue;
 +		strcpy(names, intf[i].conf_interfaces);
 +		for (name = strtok_r(names, " \t\n", &save); name;
 +			 name = strtok_r(NULL, " \t\n", &save)) {
 +			if (strcmp(name, interface))
 +				continue;
 +			generation++;
-+			ping_stop(&intf[i]);
-+			state_change(UNKNOWN, &intf[i]);
++			/* Re-resolve every matching alias; retire only its active probe. */
++			if (!strcmp(intf[i].interface, interface)) {
++				ping_stop(&intf[i]);
++				state_change(UNKNOWN, &intf[i]);
++			}
 +			uloop_timeout_set(&timeout_refresh, 1);
 +			break;
 +		}
  	}
  }
  
-@@ -172,6 +208,7 @@
+@@ -172,6 +213,7 @@
  	int ret;
  
  	log_open("pingcheck");
@@ -125,7 +130,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  
  	ret = uloop_init();
  	if (ret < 0) {
-@@ -186,8 +223,6 @@
+@@ -186,8 +228,6 @@
  		goto exit;
  	}
  
@@ -134,7 +139,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  	ret = ubus_init();
  	if (!ret) {
  		goto exit;
-@@ -200,21 +235,15 @@
+@@ -200,21 +240,15 @@
  		goto exit;
  	}
  
@@ -164,7 +169,7 @@ Signed-off-by: Bogdan Mircea <mirceapetrebogdan@gmail.com>
  
  	/* main loop */
  	uloop_run();
-@@ -225,7 +254,7 @@
+@@ -225,7 +259,7 @@
  		if (!intf[i].conf_disabled) {
  			printf("%s:\t%-8s %3.0f%% (%d/%d on %s)\n", intf[i].name,
  				   get_status_str(intf[i].state),
