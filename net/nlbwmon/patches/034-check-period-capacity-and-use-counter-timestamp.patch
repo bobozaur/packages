@@ -1,0 +1,192 @@
+Subject: [PATCH] Keep commits in their counter period and check restore limits
+
+The clock can cross a period boundary before the refresh callback rolls
+over the active counters. Write the period held by the database. Let
+backup and restore distinguish expired archives from invalid data and
+reject periods that would be truncated by the configured entry limit.
+
+Upstream-Status: Pending
+---
+--- a/database.h
++++ b/database.h
+@@ -109,6 +109,7 @@
+                   bool compress);
+ 
+ int database_load(struct dbhandle *h, const char *path, uint32_t timestamp);
++int database_validate(const char *path, uint32_t timestamp, uint32_t max_entries);
+ 
+ int database_archive(struct dbhandle *h);
+ uint32_t database_retention_cutoff(void);
+--- a/database.c
++++ b/database.c
+@@ -467,7 +467,8 @@
+ }
+ 
+ static int
+-database_restore_gzip(struct dbhandle *h, const char *path, uint32_t timestamp)
++database_restore_gzip(struct dbhandle *h, const char *path, uint32_t timestamp,
++                      uint32_t max_entries)
+ {
+ 	struct database hdr;
+ 	struct record rec;
+@@ -488,6 +489,10 @@
+ 	}
+ 
+ 	entries = db_entries(&hdr);
++	if (max_entries && entries > max_entries) {
++		err = -EFBIG;
++		goto out;
++	}
+ 	/* Even with a smaller configured limit, consume and validate the whole
+ 	 * archive. Only the selected records need storage in the staged handle. */
+ 	for (i = 0; i < entries; i++) {
+@@ -518,7 +523,7 @@
+ 
+ static int
+ database_restore_mmap(struct dbhandle *h, const char *path, uint32_t timestamp,
+-                      size_t filesize)
++                      size_t filesize, uint32_t max_entries)
+ {
+ 	struct database *db = MAP_FAILED;
+ 	uint32_t entries, i;
+@@ -550,6 +555,10 @@
+ 		err = -ERANGE;
+ 		goto out;
+ 	}
++	if (max_entries && entries > max_entries) {
++		err = -EFBIG;
++		goto out;
++	}
+ 	if (!h)
+ 		goto out;
+ 	if (h->limit > 0 && h->limit < entries)
+@@ -568,14 +577,12 @@
+ 	return err;
+ }
+ 
+-int
+-database_load(struct dbhandle *h, const char *path, uint32_t timestamp)
++static int
++database_read(struct dbhandle *h, const char *path, uint32_t timestamp,
++              uint32_t max_entries)
+ {
+-	struct dbhandle *staged = NULL;
+ 	char name[PATH_MAX];
+ 	struct stat s;
+-	uint64_t capacity;
+-	uint32_t i;
+ 	bool compress = false;
+ 	int err;
+ 
+@@ -584,13 +591,30 @@
+ 		return err ? err : -ENOENT;
+ 	if (stat(name, &s))
+ 		return -errno;
++	return compress ? database_restore_gzip(h, name, timestamp, max_entries) :
++	                  database_restore_mmap(h, name, timestamp, s.st_size, max_entries);
++}
++
++int
++database_validate(const char *path, uint32_t timestamp, uint32_t max_entries)
++{
++	return database_read(NULL, path, timestamp, max_entries);
++}
++
++int
++database_load(struct dbhandle *h, const char *path, uint32_t timestamp)
++{
++	struct dbhandle *staged = NULL;
++	uint64_t capacity;
++	uint32_t i;
++	int err;
++
+ 	if (h) {
+ 		staged = database_init(&h->db->interval, false, h->limit);
+ 		if (!staged)
+ 			return -ENOMEM;
+ 	}
+-	err = compress ? database_restore_gzip(staged, name, timestamp) :
+-	                 database_restore_mmap(staged, name, timestamp, s.st_size);
++	err = database_read(staged, path, timestamp, 0);
+ 	if (err || !h)
+ 		goto out;
+ 
+--- a/nlbwmon.c
++++ b/nlbwmon.c
+@@ -81,8 +81,11 @@
+ };
+ 
+ 
+-static int save_persistent(uint32_t timestamp)
++static int save_persistent(void)
+ {
++	/* Refresh or a conntrack event owns rollover. Until then these
++	 * counters still belong to the handle's original interval. */
++	uint32_t timestamp = db_timestamp(gdbh->db);
+ 	int err;
+ 
+ 	err = database_save(gdbh, opt.db.directory, timestamp, opt.db.compress);
+@@ -119,10 +122,9 @@
+ static int handle_shutdown(int sig)
+ {
+ 	char path[256];
+-	uint32_t timestamp = interval_timestamp(&opt.archive_interval, 0);
+ 	int err, temp_err;
+ 
+-	err = save_persistent(timestamp);
++	err = save_persistent();
+ 
+ 	if (sig == SIGTERM && !err) {
+ 		snprintf(path, sizeof(path), "%s/0.db", opt.tempdir);
+@@ -144,10 +146,8 @@
+ static void
+ handle_commit(struct uloop_timer_type *tm)
+ {
+-	uint32_t timestamp = interval_timestamp(&opt.archive_interval, 0);
+-
+ 	uloop_timer_reset(tm, opt.commit_interval * 1000);
+-	save_persistent(timestamp);
++	save_persistent();
+ }
+ 
+ static void
+@@ -346,9 +346,13 @@
+ 		    check_timestamp <= database_retention_cutoff()) {
+ 			fprintf(stderr, "Database period %u is outside retention\n",
+ 			        check_timestamp);
+-			return 1;
++			return 2;
+ 		}
+-		err = database_load(NULL, opt.db.directory, check_timestamp);
++		/* Historical queries read without a limit. The current or a
++		 * future period must fit in the active counter table at startup. */
++		err = database_validate(opt.db.directory, check_timestamp,
++		                        check_timestamp < interval_timestamp(&opt.archive_interval, 0)
++		                        ? 0 : opt.db.limit);
+ 		if (err)
+ 			fprintf(stderr, "Unable to validate database %u: %s\n",
+ 			        check_timestamp, strerror(-err));
+--- a/socket.c
++++ b/socket.c
+@@ -140,7 +140,7 @@
+ static int
+ handle_commit(int sock, const char *arg)
+ {
+-	uint32_t timestamp = interval_timestamp(&opt.archive_interval, 0);
++	uint32_t timestamp = db_timestamp(gdbh->db);
+ 	char buf[128];
+ 	int err, len;
+ 
+--- a/README.md
++++ b/README.md
+@@ -38,7 +38,9 @@
+ <dd>Validate the specified stored period in the directory selected by -o and
+ exit. This uses the database loader without starting the daemon or modifying
+ database files. With -G and -I it also rejects periods that startup would
+-remove. A nonzero exit status reports missing, expired or invalid input.</dd>
++remove. With -L the active and future periods must fit the configured record
++limit. Status 2 indicates an expired period, 1 indicates an error, and 0
++indicates a period that passed validation.</dd>
+ 
+ <dt>-p /path/to/protocol-file</dt>
+ <dd>Protocol description file, used to distinguish traffic streams by IP protocol number and port.</dd>
