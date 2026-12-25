@@ -1,0 +1,42 @@
+#!/bin/sh
+# Run with BusyBox ash, netifd's utils.sh and libubox jshn.
+# shellcheck disable=SC1090,SC1091,SC2034
+set -e
+base="$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)"
+INCLUDE_ONLY=1
+. "${NETIFD_DIR:-/lib/netifd}/utils.sh"
+. "${JSHN_SH:-/usr/share/libubox/jshn.sh}"
+. "$base/files/usr/share/openvpn/openvpn.options"
+. "$base/files/lib/netifd/proto/openvpn.sh"
+
+build() {
+	exec_params=
+	ALLOW_DEPRECATED=0
+	json_load "$1" || return 1
+	option_builder build "$OPENVPN_BOOLS" bool
+	option_builder build "$OPENVPN_PARAMS_STRING" string
+	option_builder build "$OPENVPN_LIST" list
+}
+
+build '{
+	"disable_dco": false,
+	"data_ciphers": ["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"],
+	"remote": ["xn--bcher-kva.example 1194", "backup.example 443"],
+	"route": ["192.0.2.0 255.255.255.0", "198.51.100.0 255.255.255.0"],
+	"tls_cipher": ["A", "B"],
+	"tls_ciphersuites": ["C", "D"],
+	"tls_groups": ["E", "F"]
+}' || exit 1
+[ "$exec_params" = 'data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
+remote xn--bcher-kva.example 1194
+remote backup.example 443
+route 192.0.2.0 255.255.255.0
+route 198.51.100.0 255.255.255.0
+tls-cipher A:B
+tls-ciphersuites C:D
+tls-groups E:F' ]
+
+build '{"disable_dco":true,"data_ciphers":["AES-256-GCM:AES-128-GCM"],"route":[]}' || exit 1
+[ "$exec_params" = 'disable-dco
+data-ciphers AES-256-GCM:AES-128-GCM' ]
+echo 'OpenVPN option generation passed'

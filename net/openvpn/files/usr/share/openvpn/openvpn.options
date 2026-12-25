@@ -28,7 +28,6 @@ group
 hash_size
 http_proxy
 http_proxy_option
-http_proxy_user_pass
 ifconfig
 ifconfig_ipv6
 ifconfig_ipv6_pool
@@ -70,7 +69,6 @@ remote_cert_ku
 remote_cert_tls
 replay_window
 resolv_retry
-route
 route_delay
 route_gateway
 route_ipv6

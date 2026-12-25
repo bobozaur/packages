@@ -33,6 +33,10 @@ for (let name, section in legacy) {
 	for (let key, value in section) {
 		if (substr(key, 0, 1) == '.' || key == 'enable' || key == 'enabled' || key == 'auto')
 			continue;
+		// Netifd splits a scalar assigned to an array at whitespace. Keep
+		// the arguments of one legacy directive together as one list item.
+		if (type(value) == 'string' && key in ['remote', 'route', 'push', 'setenv', 'setenv_safe'])
+			value = [value];
 		if (!uci.set('network', name, key == 'proto' ? 'ovpnproto' : key, value))
 			die(`Unable to migrate OpenVPN option ${name}.${key}\n`);
 	}
