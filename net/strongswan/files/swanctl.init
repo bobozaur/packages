@@ -1077,6 +1077,8 @@ prepare_env() {
 }
 
 reload_service() {
+	# ucitrack also sends reload to services without an active procd trigger.
+	enabled || running || return 0
 	running && {
 		prepare_env
 		[ $WAIT_FOR_INTF -eq 0 ] && {

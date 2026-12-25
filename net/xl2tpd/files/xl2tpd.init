@@ -42,6 +42,8 @@ prepare_generation() {
 
 reload_service() {
 	local active iface previous candidate result=0 submitted=0 retired=0 accepted=0
+	# ucitrack also sends reload to services without an active procd trigger.
+	enabled || running || return 0
 	# A reload keeps the previous input until its replacement is accepted.
 	local PRESERVE_GENERATIONS=1
 	prepare_generation || return 1
