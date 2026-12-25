@@ -381,9 +381,10 @@ _wifi_rfkill_block_all()   { _wifi_rfkill_set_all_to 1 ;}
 
 wifi_disable()
 {
+    # A failed publication or reload leaves every owner's retry pending.
+    _wifi_rfkill_block_all || return
     _crontab_rm_script_entries_by_arg "recheck" || return
     _cron_update || return
-    _wifi_rfkill_block_all || return
     if _cfg_global_is_unload_modules_enabled
     then
         _unload_modules

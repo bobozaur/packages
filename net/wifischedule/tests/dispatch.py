@@ -142,6 +142,12 @@ s = fixture(now='1 12:00', clients=True); entry(s, name='cfg001abc')
 s, events = invoke(s, 'stop', 'manual')
 s, events = invoke(s, 'stop', 'entry:cfg001abc')
 assert 'recheck manual' in s['crontab'] and 'recheck entry:cfg001abc' in s['crontab']
+retry = dict(s, clients=[], wifi_failure=True)
+retry, events = invoke(retry, 'recheck', 'entry:cfg001abc', status=7)
+assert retry['crontab'] == s['crontab'] and ['crontab', '-'] not in events
+del retry['wifi_failure']
+retry, events = invoke(retry, 'recheck', 'manual')
+assert changed(events) and 'recheck' not in retry['crontab']
 s['config']['wifi_schedule.@global[0].enabled'] = '0'
 s, events = invoke(s, 'recheck', 'entry:cfg001abc')
 assert 'recheck manual' in s['crontab'] and 'recheck entry:cfg001abc' not in s['crontab']
