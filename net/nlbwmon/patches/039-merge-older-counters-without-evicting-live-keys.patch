@@ -1,0 +1,114 @@
+Subject: [PATCH] database: retain live keys when merging a full mounted period
+
+On late mount, combine matching counters before discarding the oldest
+stored keys that no longer fit. Keep live keys newer than those from
+disk and serialize the ring from oldest to newest, so reloading a
+wrapped period retains its eviction order. Keep the disk format intact.
+
+--- a/database.c
++++ b/database.c
+@@ -250,7 +250,9 @@
+ 
+ 		/* database hard limit reached, start overwriting old entries */
+ 		if (err == -ENOSPC) {
+-			ptr = &h->db->records[h->off++ % h->size];
++			if (h->off == h->size)
++				h->off = 0;
++			ptr = &h->db->records[h->off++];
+ 			avl_delete(&h->index, &ptr->node);
+ 
+ 			memset(ptr, 0, sizeof(*ptr));
+@@ -332,6 +334,19 @@
+ 	return -EINVAL;
+ }
+ 
++/* Serialize in eviction order so a restart preserves the next victim. */
++static struct record *
++database_record_at(struct dbhandle *h, uint32_t i)
++{
++	if (db_entries(h->db) == h->size) {
++		uint32_t tail = h->size - h->off;
++
++		i = i < tail ? i + h->off : i - tail;
++	}
++
++	return &h->db->records[i];
++}
++
+ /* The caller retains fd for fsync after the encoder has flushed and closed. */
+ static int
+ database_save_gzip(struct dbhandle *h, int fd)
+@@ -351,7 +366,7 @@
+ 	if (gzwrite(gz, h->db, sizeof(*h->db)) != sizeof(*h->db))
+ 		goto error;
+ 	for (i = 0; i < db_entries(h->db); i++)
+-		if (gzwrite(gz, &h->db->records[i], db_recsize) != db_recsize)
++		if (gzwrite(gz, database_record_at(h, i), db_recsize) != db_recsize)
+ 			goto error;
+ 	if ((db_timestamp(h->db) & RECOVERY_ORIGIN) &&
+ 	    gzwrite(gz, &h->origin, sizeof(h->origin)) != sizeof(h->origin))
+@@ -386,7 +401,7 @@
+ 	if (fwrite(h->db, sizeof(*h->db), 1, fp) != 1)
+ 		err = -errno;
+ 	for (i = 0; !err && i < db_entries(h->db); i++)
+-		if (fwrite(&h->db->records[i], db_recsize, 1, fp) != 1)
++		if (fwrite(database_record_at(h, i), db_recsize, 1, fp) != 1)
+ 			err = -errno;
+ 	if (!err && (db_timestamp(h->db) & RECOVERY_ORIGIN) &&
+ 	    fwrite(&h->origin, sizeof(h->origin), 1, fp) != 1)
+@@ -670,13 +685,44 @@
+ 	return database_read(NULL, path, timestamp, max_entries);
+ }
+ 
++/* Storage predates the live increments. Add matching counters in place,
++ * then prepend only the newest old keys that fit. Inserting in disk order
++ * into a full live table could evict an increment before finding its base.
++ * The staging index is no longer needed, so compact its records in place. */
++static void
++database_merge(struct dbhandle *h, struct database *base)
++{
++	uint32_t i, live = db_entries(h->db), old = 0, keep;
++	struct record *records = h->db->records;
++
++	for (i = 0; i < db_entries(base); i++) {
++		if (live && !database_update(h, &base->records[i]))
++			continue;
++		if (old != i)
++			base->records[old] = base->records[i];
++		old++;
++	}
++
++	keep = h->size - live;
++	if (keep > old)
++		keep = old;
++	if (!keep)
++		return;
++
++	/* A wrapped live table is full and cannot reach this point. */
++	memmove(records + keep, records, live * sizeof(*records));
++	memcpy(records, base->records + old - keep, keep * sizeof(*records));
++	h->off = live + keep;
++	h->db->entries = htobe32(h->off);
++	database_reindex(h);
++}
++
+ int
+ database_load(struct dbhandle *h, const char *path, uint32_t timestamp)
+ {
+ 	struct dbhandle *staged = NULL;
+ 	char pinned[48];
+ 	uint64_t capacity;
+-	uint32_t i;
+ 	int fd = -1, err;
+ 
+ 	if (h) {
+@@ -711,8 +757,7 @@
+ 		if (err)
+ 			goto out;
+ 	}
+-	for (i = 0; i < db_entries(staged->db); i++)
+-		database_insert(h, &staged->db->records[i]);
++	database_merge(h, staged->db);
+ 	/* Legacy recovery files stored zero. Keep the initialized period for
+ 	 * those; newer snapshots include the original counter timestamp. */
+ 	h->origin = staged->origin;

@@ -50,6 +50,41 @@ static void check(struct dbhandle *h, int count)
 	assert(be64toh(h->db->records[0].count) == count);
 }
 
+static void check_capacity(void)
+{
+	struct record a = { .family = AF_INET, .proto = 1, .count = htobe64(3) };
+	struct record b = { .family = AF_INET, .proto = 2, .count = htobe64(7) };
+	struct record c = { .family = AF_INET, .proto = 3, .count = htobe64(5) };
+	struct dbhandle *h;
+
+	period = 20260301;
+	h = database_init(&opt.archive_interval, false, 2);
+	assert(h && !database_insert(h, &a) && !database_insert(h, &b));
+	assert(!database_save(h, "media", period, opt.db.compress));
+	database_free(h);
+
+	h = database_init(&opt.archive_interval, true, 2);
+	b.count = htobe64(4);
+	assert(h && !database_insert(h, &b) && !database_insert(h, &c));
+	assert(!database_commit(h));
+	database_free(h);
+
+	h = database_init(&opt.archive_interval, false, 2);
+	assert(h && !database_load(h, "media", period));
+	assert(db_entries(h->db) == 2);
+	assert(h->db->records[0].proto == 2 && be64toh(h->db->records[0].count) == 11);
+	assert(h->db->records[1].proto == 3 && be64toh(h->db->records[1].count) == 5);
+	assert(!database_insert(h, &a) && !database_commit(h));
+	database_free(h);
+
+	/* The next eviction must still remove C after a restart. */
+	h = database_init(&opt.archive_interval, false, 2);
+	assert(h && !database_load(h, "media", period));
+	assert(!database_insert(h, &b));
+	assert(!database_update(h, &a) && database_update(h, &c) == -ENOENT);
+	database_free(h);
+}
+
 int main(int argc, char **argv)
 {
 	struct dbhandle *h;
@@ -101,6 +136,7 @@ int main(int argc, char **argv)
 	assert(database_load(h, "media", 20260101) == 0);
 	check(h, 12);
 	database_free(h);
-	printf("late mount, recovery and rollover (%s): ok\n", argv[1]);
+	check_capacity();
+	printf("late mount, recovery, rollover and capacity (%s): ok\n", argv[1]);
 	return 0;
 }
