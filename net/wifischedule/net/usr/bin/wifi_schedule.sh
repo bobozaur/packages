@@ -173,22 +173,13 @@ _cron_update() { service cron running >/dev/null 2>&1 || service cron start >/de
 # before a write so a real read failure cannot replace existing jobs with empty input.
 _crontab_read() { crontab -l 2>/dev/null || [ ! -e /etc/crontabs/root ]; }
 
-_crontab_append_line()
-{
-    local current
-    current=$(_crontab_read) || return
-    { [ -z "$current" ] || printf '%s\n' "$current"
-      printf '%s\n' "$(_join_by_char ' ' "$@")"
-    } | crontab -
-}
-
 _crontab_filter()
 {
-    local preserve="$1"
-    shift
+    local preserve="$1" replacement="$2"
+    shift 2
     # Compare literal command words, including anonymous UCI names containing
     # brackets. A nice prefix is permitted; comments and environment stay intact.
-    awk -v script="$SCRIPT" -v args="$*" -v count="$#" \
+    awk -v script="$SCRIPT" -v args="$*" -v count="$#" -v replacement="$replacement" \
         -v preserve="$preserve" -v revision="$revision" -v entries="$entries" '
         BEGIN {
             split(args, wanted, " ")
@@ -211,12 +202,17 @@ _crontab_filter()
                 for (j = 1; j <= count; j++)
                     if ($(i + j) != wanted[j]) remove = 0
             }
-            if (!remove || (preserve == "preserve_rechecks" && NF >= 8 &&
+            if (remove && replacement != "") {
+                # Keep the existing position even with several pending owners.
+                print replacement
+                replacement = ""
+            } else if (!remove || (preserve == "preserve_rechecks" && NF >= 8 &&
                 $(NF - 2) == script && $(NF - 1) == "recheck" &&
                 ($NF == "manual" || owned[$NF] ||
                  (revision != "" && $NF ~ ("^anonymous:[0-9]+:" revision "$")))))
                 print
-        }'
+        }
+        END { if (replacement != "") print replacement }'
 }
 
 _crontab_publish()
@@ -225,13 +221,17 @@ _crontab_publish()
     { [ -z "$2" ] || printf '%s\n' "$2"; } | crontab -
 }
 
-_crontab_rm_script_entries_by_arg()
+_crontab_replace()
 {
-    local current next
+    local current next replacement="$1"
+    shift
     current=$(_crontab_read) || return
-    next=$(printf '%s\n' "$current" | _crontab_filter "" "$@") || return
+    next=$({ [ -z "$current" ] || printf '%s\n' "$current"; } |
+        _crontab_filter "" "$replacement" "$@") || return
     _crontab_publish "$current" "$next"
 }
+
+_crontab_rm_script_entries_by_arg() { _crontab_replace "" "$@"; }
 
 _crontab_print_entry()
 {
@@ -264,7 +264,7 @@ _crontab_print_entry()
 
 _crontab_build()
 {
-    { [ -z "$1" ] || printf '%s\n' "$1"; } | _crontab_filter "$2" || return
+    { [ -z "$1" ] || printf '%s\n' "$1"; } | _crontab_filter "$2" "" || return
     _cfg_global_is_enabled || return 0
 
     local entry
@@ -443,21 +443,20 @@ wifi_soft_disable()
         fi
     done
 
-    _crontab_rm_script_entries_by_arg "recheck" "$origin" || return
-
     if [ "${has_assoc}" = "false" ]
     then
         _log "notice" "No stations associated, disable wifi."
-        wifi_disable || return
-    else
-        _log "notice" "Could not disable wifi due to associated stations, retrying..."
-        local recheck_interval
-        recheck_interval=$(_uci_get_value "${GLOBAL}.recheck_interval")
-        if test -n "${recheck_interval}" && _arith_bool $(( recheck_interval > 0 )) ; then
-            _crontab_append_line "*/${recheck_interval} * * * * /bin/nice -n 19 ${SCRIPT} recheck ${origin}" || return
-        fi
+        wifi_disable
+        return
     fi
 
+    local recheck_interval retry=
+    recheck_interval=$(_uci_get_value "${GLOBAL}.recheck_interval")
+    if test -n "${recheck_interval}" && _arith_bool $(( recheck_interval > 0 )); then
+        _log "notice" "Clients connected, retrying in ${recheck_interval} minute intervals."
+        retry="*/${recheck_interval} * * * * /bin/nice -n 19 ${SCRIPT} recheck ${origin}"
+    fi
+    _crontab_replace "$retry" recheck "$origin" || return
     _cron_update
 }
 

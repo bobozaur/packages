@@ -60,6 +60,8 @@ elif command == 'crontab':
             sys.exit(1)
     else:
         assert args == ['-'], args
+        if state.get('crontab_write_error'):
+            sys.exit(1)
         state['crontab'] = sys.stdin.read()
         Path('/etc/crontabs/root').write_text(state['crontab'])
         state.pop('crontab_missing', None)

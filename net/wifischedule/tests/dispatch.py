@@ -102,6 +102,21 @@ for enabled in ('1', '0'):
 s = fixture(now='1 12:00', clients=True); entry(s)
 s, events = invoke(s, 'forcestop', 'entry:night')
 assert not changed(events) and 'recheck entry:night' in s['crontab']
+assert events.count(['crontab', '-']) == 1
+# A retry under sustained load must leave flash untouched, even when a
+# different owner has also deferred shutdown since our previous attempt.
+s['crontab'] += f'*/10 * * * * /bin/nice -n 19 {SCRIPT} recheck manual\n'
+previous = s['crontab']
+s, events = invoke(s, 'recheck', 'entry:night')
+assert s['crontab'] == previous and ['crontab', '-'] not in events
+s['config']['wifi_schedule.@global[0].recheck_interval'] = '15'
+s['crontab_write_error'] = True
+s, events = invoke(s, 'recheck', 'entry:night', status=1)
+assert s['crontab'] == previous and not changed(events)
+del s['crontab_write_error']
+s, events = invoke(s, 'recheck', 'entry:night')
+assert s['crontab'] == previous.replace('*/10', '*/15', 1)
+assert events.count(['crontab', '-']) == 1
 s['config']['wifi_schedule.night.forcewifidown'] = '1'
 s, events = invoke(s, 'recheck', 'entry:night')
 assert changed(events) and 'recheck' not in s['crontab']
