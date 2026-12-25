@@ -14,8 +14,6 @@ with (root / 'events.jsonl').open('a') as stream:
 if command == 'uci':
     if args[0] == '-X':
         args = args[1:]
-    elif args == ['show', 'wifi_schedule']:
-        raise AssertionError('anonymous entry lookup must use stable section identities')
     if args[0] == 'get':
         value = state['config'].get(args[1])
         if value is None:
@@ -25,6 +23,9 @@ if command == 'uci':
         if args[1] == 'wifi_schedule':
             for name in state['entries']:
                 print(f'wifi_schedule.{name}=entry')
+                for opt, value in state['config'].items():
+                    if opt.startswith(f'wifi_schedule.{name}.'):
+                        print(f"{opt}='{value}'")
         elif args[1] == 'wireless':
             print('wireless.radio0=wifi-device\nwireless.radio1=wifi-device')
     elif args[0] == 'set':
@@ -78,3 +79,5 @@ elif command != 'logger':
 # Read-only commands must not overwrite concurrent crontab pipeline updates.
 if (command == 'uci' and args[0] == 'set') or (command == 'crontab' and args == ['-']) or command in ('service', 'wifischedule-rfkill'):
     (root / 'state.json').write_text(json.dumps(state))
+if command == 'wifischedule-rfkill':
+    sys.exit(state.get('publication_status', 0))

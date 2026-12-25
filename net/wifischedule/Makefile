@@ -16,7 +16,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wifischedule
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=PRPL
 
 PKG_MAINTAINER:=Nils Koenig <openwrt@newk.it> 
@@ -29,7 +29,7 @@ define Package/wifischedule
   SECTION:=net
   CATEGORY:=Network
   DEPENDS:=+uci +libuci +ubus +wifi-scripts
-  EXTRA_DEPENDS:=libuci (>=2025.12.02~66127cd7-r2), wifi-scripts (>=1.0-r13)
+  EXTRA_DEPENDS:=libuci (>=2025.12.02~66127cd7-r3), wifi-scripts (>=1.0-r13)
 endef
 
 define Package/wifischedule/description

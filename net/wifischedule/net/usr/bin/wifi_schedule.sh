@@ -84,11 +84,33 @@ _cfg_global_is_unload_modules_enabled()
     _uci_bool "${unload_modules}"
 }
 
-# Prints: `entry1_name$'\n'entry2_name$'\n'...`
-_cfg_list_entries()
+_cfg_load_entries()
 {
-    # Positional aliases can select a different entry after another is removed.
-    uci -X show "${PACKAGE}" | awk -F= '$2 == "entry" { n = split($1, a, "."); print a[n] }'
+    local config
+    config=$(uci show "${PACKAGE}") || return 1
+    # Keep explicit names distinct from UCI's generated names. Both the
+    # latter and @entry positions can be reused after a section is deleted.
+    set -f
+    entries=$(printf '%s\n' "$config" | awk -F= '$2 == "entry" { n = split($1, a, "."); print a[n] }') || return 1
+    revision=
+    case "$entries" in
+        *'@entry['*)
+            revision=$(printf '%s\n' "$config" | sha256sum) || return 1
+            revision=${revision%% *}
+            ;;
+    esac
+}
+
+_cfg_origin()
+{
+    local index
+    case "$1" in
+        '@entry['*)
+            index=${1#*\[}
+            printf 'anonymous:%s:%s' "${index%\]}" "$revision"
+            ;;
+        *) printf 'entry:%s' "$1" ;;
+    esac
 }
 
 _cfg_entry_is_enabled() {
@@ -117,7 +139,7 @@ _cfg_can_wifi_run_now()
     now=$(date '+%w %H:%M') || return 1
     nowdow="${now%% *}"
     nowminutes=$(schedule_time_minutes "${now#* }") || return 1
-    for entry in $(_cfg_list_entries)
+    for entry in $entries
     do
         test -n "${entry}" || continue
         _cfg_entry_is_enabled "${entry}" || continue
@@ -171,7 +193,8 @@ _crontab_rm_script_entries_by_arg()
 
 _crontab_add_from_cfg_entry()
 {
-    local entry="$1"
+    local entry="$1" origin
+    origin=$(_cfg_origin "$entry")
     local starttime stoptime daysofweek forcewifidown 
     starttime=$(    _uci_get_value "${PACKAGE}.${entry}.starttime" ) || return 1
     stoptime=$(     _uci_get_value "${PACKAGE}.${entry}.stoptime"  ) || return 1
@@ -186,7 +209,7 @@ _crontab_add_from_cfg_entry()
     stopdow=$(schedule_weekdays "$offset" $daysofweek) || return 1
 
     if [ "$startminutes" -ne "$stopminutes" ]; then
-        _crontab_append_line "$((startminutes % 60)) $((startminutes / 60)) * * ${fdow} ${SCRIPT} start entry:${entry}" || return
+        _crontab_append_line "$((startminutes % 60)) $((startminutes / 60)) * * ${fdow} ${SCRIPT} start ${origin}" || return
     fi
 
     local stopmode="stop"
@@ -194,7 +217,7 @@ _crontab_add_from_cfg_entry()
         stopmode="forcestop"
     fi
 
-    _crontab_append_line "$((stopminutes % 60)) $((stopminutes / 60)) * * ${stopdow} ${SCRIPT} ${stopmode} entry:${entry}" || return
+    _crontab_append_line "$((stopminutes % 60)) $((stopminutes / 60)) * * ${stopdow} ${SCRIPT} ${stopmode} ${origin}" || return
 
     return 0
 }
@@ -206,9 +229,16 @@ _crontab_reset_from_cfg()
         # Explicit origins remain valid requests across an upgrade. The first
         # invocation revalidates named entries; unowned legacy retries are lost.
         current=$(_crontab_read) || return
-        retries=$(printf '%s\n' "$current" | awk -v script="$SCRIPT" '
+        retries=$(printf '%s\n' "$current" | awk -v script="$SCRIPT" -v revision="$revision" -v entries="$entries" '
+            BEGIN {
+                n = split(entries, names, "\n")
+                for (i = 1; i <= n; i++)
+                    if (names[i] !~ /^@/) owned["entry:" names[i]] = 1
+            }
             $0 !~ /^[[:space:]]*(#|[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*=)/ {
-                if (NF >= 8 && $(NF - 2) == script && $(NF - 1) == "recheck" && ($NF == "manual" || $NF ~ /^entry:[^@]/))
+                if (NF >= 8 && $(NF - 2) == script && $(NF - 1) == "recheck" &&
+                    ($NF == "manual" || owned[$NF] ||
+                     (revision != "" && $NF ~ ("^anonymous:[0-9]+:" revision "$"))))
                     print
             }')
     fi
@@ -220,7 +250,7 @@ _crontab_reset_from_cfg()
     _cfg_global_is_enabled || return 0
 
     local entry
-    for entry in $(_cfg_list_entries)
+    for entry in $entries
     do
         test -n "${entry}" || continue
         _cfg_entry_is_enabled "${entry}" || continue
@@ -318,11 +348,14 @@ _wifi_get_interfaces() { iwinfo | awk '/[^[:alnum:]]ESSID[^[:alnum:]]/ { print $
 
 _wifi_rfkill_set_all_to()
 {
-    local status="$1"
+    local status="$1" result=0
     _arith_bool $(( status == 0 || status == 1 )) || return 1
-    /usr/libexec/wifischedule-rfkill "$status" || return
+    /usr/libexec/wifischedule-rfkill "$status" || result=$?
+    # Exit 2 means the rename is visible but its directory sync failed.
+    case "$result" in 0|2) ;; *) return "$result" ;; esac
     # Automatic state changes must not activate another writer's saved edits.
-    ubus call network.wireless reload
+    ubus call network.wireless reload || return
+    return "$result"
 }
 
 _wifi_rfkill_unblock_all() { _wifi_rfkill_set_all_to 0 ;}
@@ -429,9 +462,14 @@ wifi_startup()
 # An old cron verb never overrides current configuration or another allow window.
 wifi_scheduled_action()
 {
-    local action="$1" origin="$2" entry force
+    local action="$1" origin="$2" entry force id
+    _cfg_load_entries || return
     case "$origin" in
         entry:*) entry="${origin#entry:}" ;;
+        anonymous:*)
+            id=${origin#anonymous:}
+            entry="@entry[${id%%:*}]"
+            ;;
         *)
             # Queued pre-upgrade jobs lack an unambiguous entry identity.
             for action in start stop forcestop recheck; do
@@ -441,7 +479,9 @@ wifi_scheduled_action()
             return
             ;;
     esac
-    if ! _cfg_global_is_enabled || ! _cfg_entry_is_enabled "$entry"; then
+    if ! printf '%s\n' "$entries" | grep -Fxq "$entry" ||
+       [ "$origin" != "$(_cfg_origin "$entry")" ] ||
+       ! _cfg_global_is_enabled || ! _cfg_entry_is_enabled "$entry"; then
         _crontab_rm_script_entries_by_arg recheck "$origin" || return
         _cron_update
         return
@@ -505,10 +545,10 @@ main() {
 
     case "$1" in
         cron-only)
-            _crontab_reset_from_cfg preserve_rechecks && _cron_update
+            _cfg_load_entries && _crontab_reset_from_cfg preserve_rechecks && _cron_update
             ;;
         cron)
-            _crontab_reset_from_cfg && _cron_update && wifi_startup
+            _cfg_load_entries && _crontab_reset_from_cfg && _cron_update && wifi_startup
             ;;
         start|stop|forcestop|recheck)
             if [ "$1" = recheck ] && [ -z "$2" ]; then
@@ -524,7 +564,7 @@ main() {
                 esac
             fi
             ;;
-        startup) wifi_startup ;;
+        startup) _cfg_load_entries && wifi_startup ;;
         getmodules) get_module_list ;;
         savemodules) save_module_list_uci ;;
         help|--help|-h|*) usage ;;

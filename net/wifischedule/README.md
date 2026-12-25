@@ -36,8 +36,11 @@ Stop and ForceStop commands remain available with scheduling disabled; a pending
 manual graceful stop retains that ownership when it rechecks.
 
 Package upgrades rebuild cron jobs using current section identities without
-changing radio state. Explicit pending rechecks survive and revalidate their
-owners when they run. Legacy retries without an owner are discarded.
+changing radio state. Named entries and manual stops retain their pending
+rechecks. Jobs for anonymous entries expire when the schedule configuration
+changes, since deleting an entry can reuse its position. Rebuild jobs with
+`wifi_schedule.sh cron-only` after editing UCI directly. Legacy retries
+without an owner are discarded.
 
 Logging if enabled is done to the file `/var/log/wifi_schedule.log` and can be reviewed through the "View Logfile" tab.
 The cron jobs created can be reviewed through the "View Cron Jobs" tab.

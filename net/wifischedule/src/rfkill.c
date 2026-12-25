@@ -42,8 +42,15 @@ int main(int argc, char **argv)
 		if (!strcmp(section->type, "wifi-device") && uci_set(ctx, &ptr))
 			goto out;
 	}
-	if (!uci_commit(ctx, &package, true))
+	switch (uci_commit(ctx, &package, true)) {
+	case UCI_OK:
 		result = 0;
+		break;
+	case UCI_ERR_PUBLISHED:
+		/* The runtime must follow the now-visible committed settings. */
+		result = 2;
+		break;
+	}
 out:
 	if (result)
 		uci_perror(ctx, "wifischedule");

@@ -145,6 +145,36 @@ assert s['crontab'].count('recheck') == 2
 s, events = invoke(s, 'forcestop', '@entry[0]')
 assert not changed(events)
 
+# Anonymous names and positions are both reusable. Removing an earlier
+# section must not give an old retry the replacement's force policy.
+s = fixture(now='1 12:00', clients=True)
+entry(s, name='@entry[0]')
+entry(s, name='@entry[1]', force='1')
+s, events = invoke(s, 'cron-only')
+origin = next(line.split()[-1] for line in s['crontab'].splitlines() if ' stop ' in line)
+s, events = invoke(s, 'stop', origin)
+assert not changed(events) and f'recheck {origin}' in s['crontab']
+s, events = invoke(s, 'cron-only')
+assert f'recheck {origin}' in s['crontab']
+replacement = fixture(now='1 12:00', clients=True)
+entry(replacement, name='@entry[0]', force='1')
+replacement['crontab'] = s['crontab']
+s, events = invoke(replacement, 'cron-only')
+assert f'recheck {origin}' not in s['crontab']
+s, events = invoke(s, 'recheck', origin)
+assert not changed(events)
+new_origin = next(line.split()[-1] for line in s['crontab'].splitlines() if ' forcestop ' in line)
+s, events = invoke(s, 'forcestop', new_origin)
+assert changed(events)
+
+# A visible but unsynced publication needs a reload and an error. A
+# pre-publication failure leaves the committed radio state alone.
+for code in (1, 2):
+    s = fixture()
+    s['publication_status'] = code
+    _, events = invoke(s, 'start', 'manual', status=code)
+    assert (['ubus', 'call', 'network.wireless', 'reload'] in events) == (code == 2)
+
 # A user entry named manual is still a schedule-owned request.
 s = fixture(now='1 12:00', clients=True); entry(s, name='manual')
 s, events = invoke(s, 'stop', 'manual')
