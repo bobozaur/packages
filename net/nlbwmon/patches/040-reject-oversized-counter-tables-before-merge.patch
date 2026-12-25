@@ -1,0 +1,37 @@
+--- a/database.c
++++ b/database.c
+@@ -555,13 +555,11 @@
+ 		err = -EFBIG;
+ 		goto out;
+ 	}
+-	/* Even with a smaller configured limit, consume and validate the whole
+-	 * archive. Only the selected records need storage in the staged handle. */
+ 	for (i = 0; i < entries; i++) {
+ 		err = database_gzread(gz, &rec, db_recsize);
+ 		if (err)
+ 			goto out;
+-		if (h && (!h->limit || i < h->limit)) {
++		if (h) {
+ 			err = database_insert(h, &rec);
+ 			if (err)
+ 				goto out;
+@@ -644,8 +642,6 @@
+ 	}
+ 	if (!h)
+ 		goto out;
+-	if (h->limit > 0 && h->limit < entries)
+-		entries = h->limit;
+ 
+ 	for (i = 0; i < entries; i++) {
+ 		err = database_insert(h, db_diskrecord(db, i));
+@@ -738,7 +734,9 @@
+ 			path = pinned;
+ 		}
+ 	}
+-	err = database_read(staged, path, timestamp, 0);
++	/* A smaller trial limit must not turn a partial load into the next
++	 * persistent database. Historical queries have an unlimited handle. */
++	err = database_read(staged, path, timestamp, h ? h->limit : 0);
+ 	if (err || !h)
+ 		goto out;
+ 

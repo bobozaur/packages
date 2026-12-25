@@ -1,0 +1,74 @@
+--- a/client.c
++++ b/client.c
+@@ -260,6 +260,11 @@
+ 		return received < 0 ? received : -ENODATA;
+ 	}
+ 
++	if (client_opt.timestamp && db_timestamp(&db) != client_opt.timestamp) {
++		close(ctrl_socket);
++		return -ESTALE;
++	}
++
+ 	*h = database_mem(cmp_fn, client_opt.group_by);
+ 
+ 	if (!*h) {
+@@ -286,6 +291,7 @@
+ 		}
+ 	}
+ 
++	(*h)->db->timestamp = db.timestamp;
+ 	database_reorder(*h, sort_fn, client_opt.order_by);
+ 
+ 	close(ctrl_socket);
+@@ -400,6 +406,7 @@
+ {
+ 	struct dbhandle *h = NULL;
+ 	struct record *rec = NULL;
++	uint32_t period;
+ 	char columns[MAX] = { };
+ 	struct protocol *pr;
+ 	int8_t i, r, n;
+@@ -428,7 +435,9 @@
+ 	columns[TX_BYTES] = 1;
+ 	columns[TX_PKTS]  = 1;
+ 
+-	printf("{\"columns\":[");
++	period = db_timestamp(h->db);
++	printf("{\"period\":\"%04u-%02u-%02u\",\"columns\":[",
++	       period / 10000, period % 10000 / 100, period % 100);
+ 
+ 	for (i = 0, n = 0, r = 0; i < MAX; i++) {
+ 		if (!columns[i])
+@@ -839,6 +848,8 @@
+ 	}
+ 
+ 	err = cmd->fn();
++	if (!err && (fflush(stdout) || ferror(stdout)))
++		err = -EIO;
+ 
+ 	if (err) {
+ 		fprintf(stderr, "Error while processing command: %s\n",
+--- a/socket.c
++++ b/socket.c
+@@ -83,15 +83,14 @@
+ 	else {
+ 		h = database_init(&opt.archive_interval, false, 0);
+ 
+-		if (!h) {
+-			err = ENOMEM;
+-			goto out;
+-		}
++		if (!h)
++			return -ENOMEM;
+ 
+ 		err = database_load(h, opt.db.directory, timestamp);
+-
+-		if (err)
+-			goto out;
++		if (err) {
++			database_free(h);
++			return err;
++		}
+ 	}
+ 
+ 	if (send_data(sock, h->db, sizeof(*h->db)) != sizeof(*h->db)) {

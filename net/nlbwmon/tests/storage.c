@@ -85,6 +85,40 @@ static void check_capacity(void)
 	database_free(h);
 }
 
+static void check_limit_change(void)
+{
+	struct record rec = { .family = AF_INET, .count = htobe64(7) };
+	struct dbhandle *h;
+
+	period = 20260401;
+	h = database_init(&opt.archive_interval, false, 3);
+	assert(h);
+	for (rec.proto = 1; rec.proto <= 3; rec.proto++)
+		assert(!database_insert(h, &rec));
+	assert(!database_commit(h));
+	assert(!database_save(h, "tmp", 0, opt.db.compress));
+	database_free(h);
+
+	/* A trial configuration must never become a writer of a partial
+	 * table, whether loaded on startup, at recovery, or on a late mount. */
+	h = database_init(&opt.archive_interval, false, 2);
+	assert(h && database_load(h, "media", period) == -EFBIG);
+	assert(database_load(h, "tmp", 0) == -EFBIG);
+	assert(!db_entries(h->db));
+	rec.proto = 3;
+	rec.count = htobe64(4);
+	assert(!database_insert(h, &rec));
+	assert(database_commit(h) == -EFBIG);
+	check(h, 4);
+	database_free(h);
+
+	h = database_init(&opt.archive_interval, false, 3);
+	assert(h && !database_load(h, "media", period));
+	assert(db_entries(h->db) == 3);
+	assert(h->db->records[2].proto == 3 && be64toh(h->db->records[2].count) == 7);
+	database_free(h);
+}
+
 int main(int argc, char **argv)
 {
 	struct dbhandle *h;
@@ -137,6 +171,7 @@ int main(int argc, char **argv)
 	check(h, 12);
 	database_free(h);
 	check_capacity();
-	printf("late mount, recovery, rollover and capacity (%s): ok\n", argv[1]);
+	check_limit_change();
+	printf("late mount, recovery, rollover, capacity and limit changes (%s): ok\n", argv[1]);
 	return 0;
 }
