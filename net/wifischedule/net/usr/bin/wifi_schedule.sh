@@ -176,7 +176,7 @@ _crontab_add_from_cfg_entry()
     starttime=$(    _uci_get_value "${PACKAGE}.${entry}.starttime" ) || return 1
     stoptime=$(     _uci_get_value "${PACKAGE}.${entry}.stoptime"  ) || return 1
     daysofweek=$(   _uci_get_value "${PACKAGE}.${entry}.daysofweek") || return 1
-    forcewifidown=$(_uci_get_value "${PACKAGE}.${entry}.forcewifidown")
+    forcewifidown=$(_uci_get_value_raw "${PACKAGE}.${entry}.forcewifidown") || forcewifidown=0
     
     local startminutes stopminutes fdow stopdow offset=0
     startminutes=$(schedule_time_minutes "$starttime") || return 1
@@ -457,7 +457,7 @@ wifi_scheduled_action()
         return
     fi
     [ "$action" != start ] || return 0
-    force=$(_uci_get_value "${PACKAGE}.${entry}.forcewifidown") || return 1
+    force=$(_uci_get_value_raw "${PACKAGE}.${entry}.forcewifidown") || force=0
     if _uci_bool "$force"; then
         wifi_disable
     else

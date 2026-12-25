@@ -82,6 +82,23 @@ for case in ('global-disabled', 'entry-disabled', 'entry-deleted'):
     assert not changed(events) and 'recheck entry:night' not in s['crontab'], case
 
 # Current force/union policy supersedes stale cron verbs and pending retries.
+for clients in (False, True):
+    s = fixture(now='1 12:00', clients=clients); entry(s)
+    del s['config']['wifi_schedule.night.forcewifidown']
+    s, events = invoke(s, 'stop', 'entry:night')
+    assert changed(events) == (not clients)
+    assert ('recheck entry:night' in s['crontab']) == clients
+
+# Applying a schedule and rolling it back must preserve mixed radio states.
+s = fixture(now='1 12:00'); entry(s)
+radios = {'wireless.radio0.disabled': '0', 'wireless.radio1.disabled': '1'}
+s['config'].update(radios)
+for enabled in ('1', '0'):
+    s['config']['wifi_schedule.@global[0].enabled'] = enabled
+    s, events = invoke(s, 'cron-only')
+    assert not changed(events) and radios.items() <= s['config'].items()
+    assert ('entry:night' in s['crontab']) == (enabled == '1')
+
 s = fixture(now='1 12:00', clients=True); entry(s)
 s, events = invoke(s, 'forcestop', 'entry:night')
 assert not changed(events) and 'recheck entry:night' in s['crontab']
