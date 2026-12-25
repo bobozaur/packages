@@ -36,16 +36,6 @@ _arith_bool() { [ "$1" -ne 0 ] ;}
 # Usage: if _uci_bool $(_uci_get_value "foo.bar") ...
 _uci_bool() { [ "$1" -eq 1 ] ;}
 
-# Usage: _join_by_char , foo bar baz
-# Prints: `foo.bar,baz`
-_join_by_char()
-{
-    local IFS
-    IFS="$1"
-    shift
-    printf "%s" "$*"
-}
-
 ## Usage: _log [emerg, alert, crit, err, warning, notice, info, debug] "Message ..."
 _log()
 {
@@ -402,49 +392,14 @@ wifi_disable()
 
 wifi_soft_disable()
 {
-    local origin="${1:-manual}"
-    if ! command -v iwinfo >/dev/null 2>&1 ; then
-        _log "info" "iwinfo not available, skipping"
-        return 1
-    fi
+    local origin="${1:-manual}" ignore_stations stations
+    ignore_stations=$(_uci_get_value_raw "${GLOBAL}.ignore_stations") || ignore_stations=
 
-    local has_assoc=false
-    local mac_filter='([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}'
-
-    local ignore_stations ignore_stations_filter
-    ignore_stations=$(_uci_get_value_raw "${GLOBAL}.ignore_stations")
-    # shellcheck disable=SC2086
-    ignore_stations_filter=$(_join_by_char "|" ${ignore_stations})
-
-    # check if no stations are associated
-    local _if
-    for _if in $(_wifi_get_interfaces)
-    do
-        local stations ignored_stations
-        stations=$(iwinfo "${_if}" assoclist | grep -o -E "${mac_filter}")
-        if [ -n "${ignore_stations}" ]; then
-            local all_stations="${stations}"
-            # shellcheck disable=SC2086
-            stations=$(printf "%s\n" ${stations} | grep -vwi -E "${ignore_stations_filter}")
-            # shellcheck disable=SC2086
-            ignored_stations="$(printf "%s\n" ${all_stations} ${stations} | sort | uniq -u)"
-        fi
-
-        test -n "${stations}" || continue
-
-        has_assoc=true
-
-        # shellcheck disable=SC2086
-        _log "info" "Clients connected on '${_if}': $(_join_by_char ' ' ${stations})" || true
-        if test -n "${ignored_stations}"
-        then
-        # shellcheck disable=SC2086
-        _log "info" "Clients ignored on   '${_if}': $(_join_by_char ' ' ${ignored_stations})" || true
-        fi
-    done
-
-    if [ "${has_assoc}" = "false" ]
-    then
+    if ! stations=$(ucode /usr/share/wifischedule/stations.uc "$ignore_stations"); then
+        _log "warning" "Cannot determine connected clients, keeping wifi enabled."
+    elif [ -n "$stations" ]; then
+        _log "info" "Clients connected on $stations"
+    else
         _log "notice" "No stations associated, disable wifi."
         wifi_disable
         return
@@ -453,7 +408,7 @@ wifi_soft_disable()
     local recheck_interval retry=
     recheck_interval=$(_uci_get_value "${GLOBAL}.recheck_interval")
     if test -n "${recheck_interval}" && _arith_bool $(( recheck_interval > 0 )); then
-        _log "notice" "Clients connected, retrying in ${recheck_interval} minute intervals."
+        _log "notice" "Retrying in ${recheck_interval} minute intervals."
         retry="*/${recheck_interval} * * * * /bin/nice -n 19 ${SCRIPT} recheck ${origin}"
     fi
     _crontab_replace "$retry" recheck "$origin" || return

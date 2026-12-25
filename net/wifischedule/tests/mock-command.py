@@ -65,12 +65,12 @@ elif command == 'crontab':
         state['crontab'] = sys.stdin.read()
         Path('/etc/crontabs/root').write_text(state['crontab'])
         state.pop('crontab_missing', None)
-elif command == 'iwinfo':
-    if not args:
-        print('wlan0  ESSID: "fixture"')
-    else:
-        assert args == ['wlan0', 'assoclist'], args
-        print('\n'.join(state['clients']))
+elif command == 'ucode':
+    assert args == ['/usr/share/wifischedule/stations.uc', ''], args
+    if state.get('stations_error'):
+        sys.exit(1)
+    if state['clients']:
+        print('wlan0: ' + ' '.join(state['clients']))
 elif command == 'lock':
     if args[0] != '-u' and state.get('lock_failure'):
         sys.exit(1)

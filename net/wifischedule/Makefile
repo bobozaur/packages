@@ -16,7 +16,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wifischedule
 PKG_VERSION:=1.1.0
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_LICENSE:=PRPL
 
 PKG_MAINTAINER:=Nils Koenig <openwrt@newk.it> 
@@ -28,8 +28,8 @@ define Package/wifischedule
   TITLE:=Turns WiFi on and off according to a schedule
   SECTION:=net
   CATEGORY:=Network
-  DEPENDS:=+uci +libuci +ubus +wifi-scripts
-  EXTRA_DEPENDS:=libuci (>=2025.12.02~66127cd7-r3), wifi-scripts (>=1.0-r13), busybox (>=1.38.0-r4)
+  DEPENDS:=+uci +libuci +ubus +wifi-scripts +ucode +ucode-mod-nl80211
+  EXTRA_DEPENDS:=libuci (>=2025.12.02~66127cd7-r3), wifi-scripts (>=1.0-r13), busybox (>=1.38.0-r4), ucode-mod-nl80211 (>=2026.10.18~d2e8b8d2-r4)
 endef
 
 define Package/wifischedule/description
@@ -60,6 +60,7 @@ define Package/wifischedule/install
 	$(INSTALL_BIN) ./net/usr/bin/wifi_schedule.sh $(1)/usr/bin/wifi_schedule.sh
 	$(INSTALL_DIR) $(1)/usr/share/wifischedule
 	$(INSTALL_DATA) ./net/usr/share/wifischedule/time.sh $(1)/usr/share/wifischedule/time.sh
+	$(INSTALL_DATA) ./net/usr/share/wifischedule/stations.uc $(1)/usr/share/wifischedule/stations.uc
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_DATA) ./net/etc/config/wifi_schedule $(1)/etc/config/wifi_schedule
 	$(INSTALL_DIR) $(1)/etc/init.d

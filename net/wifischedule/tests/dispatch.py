@@ -14,7 +14,7 @@ SCRIPT = '/usr/bin/wifi_schedule.sh'
 MOCK = Path('/tests/mock-command.py')
 assert Path('/usr/libexec/wifischedule-rfkill').read_bytes() == MOCK.read_bytes(), 'isolated native updater required'
 (ROOT / 'bin').mkdir(exist_ok=True)
-for command in ('uci', 'date', 'crontab', 'iwinfo', 'lock', 'service', 'logger', 'ubus'):
+for command in ('uci', 'date', 'crontab', 'ucode', 'lock', 'service', 'logger', 'ubus'):
     path = ROOT / 'bin' / command
     if not path.exists():
         path.symlink_to(MOCK)
@@ -88,6 +88,17 @@ for clients in (False, True):
     s, events = invoke(s, 'stop', 'entry:night')
     assert changed(events) == (not clients)
     assert ('recheck entry:night' in s['crontab']) == clients
+
+# A failed station snapshot keeps the job until a complete, empty one.
+s = fixture(now='1 12:00'); entry(s)
+s['stations_error'] = True
+s, events = invoke(s, 'stop', 'entry:night')
+assert not changed(events) and 'recheck entry:night' in s['crontab']
+s, events = invoke(s, 'recheck', 'entry:night')
+assert not changed(events) and ['crontab', '-'] not in events
+del s['stations_error']
+s, events = invoke(s, 'recheck', 'entry:night')
+assert changed(events) and 'recheck' not in s['crontab']
 
 # Applying a schedule and rolling it back must preserve mixed radio states.
 s = fixture(now='1 12:00'); entry(s)

@@ -2,7 +2,7 @@
 Turns WiFi on and off according to a schedule on an openwrt router
 
 ## Components
-* wifischedule: Shell script that creates cron jobs based on configuration provided in UCI and does all the other logic of enabling and disabling wifi with the use of `/sbin/wifi` and `/usr/bin/iwinfo`. Can be used standalone.
+* wifischedule: Creates cron jobs from UCI settings, checks connected stations through nl80211 and reloads the committed wireless configuration through ubus. Can be used standalone.
 * luci-app-wifischedule: LUCI frontend for creating the UCI configuration and triggering the actions. Depends on wifischedule.
 
 
@@ -56,7 +56,7 @@ The button "Determine Modules Automatically" tries to make a best guess determin
 When un-/loading the modules, there is a certain number of retries (`module_load`) performed.
 
 The option "Force disabling wifi even if stations associated" does what it says - when activated it simply shuts down WiFi.
-When unchecked, its checked every `recheck_interval` minutes if there are still stations associated. Once the stations disconnect, WiFi is disabled. To ignore associated stations add their MAC to `ignore_stations`.
+When unchecked, WiFi stays enabled until a complete station check finds no connected clients. A failed interface or station query also leaves WiFi enabled. Set a positive `recheck_interval` to retry every N minutes. To ignore specific stations, list their MAC addresses in `ignore_stations`, separated by spaces.
 
 Please note, that the parameters `module_load`, `recheck_interval` and `ignore_stations` are only accessible through uci.
 
@@ -115,7 +115,8 @@ Makes sure time window is checked and WIFI is enabled or disabled accordingly wh
 
 ## Tests
 
-Run the pure time/day boundary cases with `busybox ash tests/time.sh`. The public
+Run the time/day boundary cases with `busybox ash tests/time.sh` and the
+station checks with `sh tests/stations.sh` using ucode and a mock nl80211 module. The public
 CLI cases run through `sh tests/run-dispatch.sh IMAGE`, where IMAGE supplies Bash,
 Python 3 and standard text tools. The runner mounts the product files unchanged
 and substitutes external commands in a container without network access; it
