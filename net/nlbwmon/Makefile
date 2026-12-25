@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nlbwmon
-PKG_RELEASE:=12
+PKG_RELEASE:=13
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/jow-/nlbwmon.git
@@ -24,7 +24,7 @@ TARGET_CFLAGS += -I$(STAGING_DIR)/usr/include/libnl-tiny
 define Package/nlbwmon
   SECTION:=net
   CATEGORY:=Network
-  DEPENDS:=+libubox +libnl-tiny +zlib +kmod-nf-conntrack-netlink
+  DEPENDS:=+libubox +libuci +libnl-tiny +zlib +kmod-nf-conntrack-netlink
   TITLE:=OpenWrt Traffic Usage Monitor
 endef
 

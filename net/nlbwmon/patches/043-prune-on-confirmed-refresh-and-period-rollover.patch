@@ -1,0 +1,273 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -31,7 +31,7 @@
+   add_definitions(-DHAVE_ULOOP_INTERVAL)
+ endif()
+ 
+-target_link_libraries(nlbwmon ubox z)
++target_link_libraries(nlbwmon ubox uci z)
+ 
+ set(CMAKE_INSTALL_PREFIX /usr)
+ 
+--- a/database.h
++++ b/database.h
+@@ -122,7 +122,7 @@
+ 
+ int database_archive(struct dbhandle *h);
+ uint32_t database_retention_cutoff(void);
+-int database_cleanup(void);
++int database_cleanup(struct dbhandle *h);
+ 
+ void database_free(struct dbhandle *h);
+ 
+--- a/database.c
++++ b/database.c
+@@ -854,52 +854,79 @@
+ 	if (!opt.db.generations)
+ 		return 0;
+ 
+-	return interval_timestamp(&opt.archive_interval, -opt.db.generations);
++	return interval_timestamp(&opt.archive_interval, -(int)opt.db.generations);
+ }
+ 
+ int
+-database_cleanup(void)
++database_cleanup(struct dbhandle *h)
+ {
+-	uint32_t timestamp, num;
++	uint32_t cutoff = database_retention_cutoff();
++	uint32_t current = db_timestamp(h->db);
++	struct db_origin origin;
+ 	struct dirent *entry;
+-	char *e, path[256];
++	char pinned[48];
++	int fd, err;
+ 	DIR *d;
+ 
+-	if (!opt.db.generations)
++	if (cutoff < 20000101)
+ 		return 0;
++	if (cutoff >= current || current != interval_timestamp(&opt.archive_interval, 0))
++		return -EAGAIN;
+ 
+-	d = opendir(opt.db.directory);
+-
+-	if (!d)
+-		return -errno;
+-
+-	errno = 0;
+-	timestamp = database_retention_cutoff();
+-
+-	while ((entry = readdir(d)) != NULL) {
+-		if (entry->d_type != DT_REG)
+-			continue;
+-
+-		num = strtoul(entry->d_name, &e, 10);
+-
+-		if (e == entry->d_name || *e != '.')
+-			continue;
+-
+-		if (strcmp(e, ".db") != 0 && strcmp(e, ".db.gz") != 0)
+-			continue;
++	/* Check the same directory that will be pruned. A failed next-period
++	 * load or a late mount must not discard the only usable history. */
++	fd = database_directory(opt.db.directory, pinned, sizeof(pinned), &origin);
++	if (fd < 0)
++		return fd;
++	if (h->origin.ino && (origin.dev != h->origin.dev || origin.ino != h->origin.ino)) {
++		close(fd);
++		return -EXDEV;
++	}
++	if (h->pristine || !h->origin.ino) {
++		err = database_validate(pinned, current, h->limit);
++		if (err != -ENOENT) {
++			close(fd);
++			return err ? err : -EAGAIN;
++		}
++	}
++	d = fdopendir(fd);
++	if (!d) {
++		err = -errno;
++		close(fd);
++		return err;
++	}
+ 
+-		if (num < 20000101 || num > timestamp)
++	err = 0;
++	for (;;) {
++		const char *name;
++		uint32_t num;
++
++		errno = 0;
++		entry = readdir(d);
++		if (!entry) {
++			if (errno)
++				err = -errno;
++			break;
++		}
++		name = entry->d_name;
++		if (strspn(name, "0123456789") != 8 ||
++		    (strcmp(name + 8, ".db") && strcmp(name + 8, ".db.gz")))
+ 			continue;
+ 
+-		snprintf(path, sizeof(path), "%s/%u%s", opt.db.directory, num, e);
+-
+-		if (unlink(path))
+-			fprintf(stderr, "Unable to delete %s: %s\n", path, strerror(errno));
++		num = strtoul(name, NULL, 10);
++		if (num >= 20000101 && num <= cutoff) {
++			struct stat st;
++
++			if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
++				if (!S_ISREG(st.st_mode) || !unlinkat(fd, name, 0))
++					continue;
++			}
++			if (errno != ENOENT)
++				err = -errno;
++		}
+ 	}
+-
+ 	closedir(d);
+-
+-	return -errno;
++	return err;
+ }
+ 
+ int
+--- a/nlbwmon.c
++++ b/nlbwmon.c
+@@ -39,6 +39,9 @@
+ #include <string.h>
+ #include <libgen.h>
+ #include <errno.h>
++#include <limits.h>
++#include <sys/stat.h>
++#include <uci.h>
+ 
+ #include <endian.h>
+ 
+@@ -127,6 +130,79 @@
+ 	save_persistent();
+ }
+ 
++/* procd can start a trial configuration before a checked Apply is
++ * confirmed. After rollback, the trial process can still be running.
++ * Check the committed policy, ignoring session and CLI deltas. */
++static bool
++retention_confirmed(void)
++{
++	const char *path = getenv("NLBWMON_CONFIG");
++	const char *directory, *generations, *interval;
++	struct uci_context *ctx;
++	struct uci_element *e;
++	struct uci_package *p = NULL;
++	struct uci_section *cfg = NULL;
++	struct stat before, after;
++	struct interval spec;
++	bool confirmed = false;
++	FILE *fp;
++	char *end;
++
++	if (!path)
++		return true;
++	ctx = uci_alloc_context();
++	if (!ctx)
++		return false;
++	fp = fopen(path, "r");
++	if (!fp || uci_import(ctx, fp, "nlbwmon", &p, true) || !p ||
++	    !stat("/var/run/rpcd/snapshot-files/nlbwmon", &before) || errno != ENOENT ||
++	    fstat(fileno(fp), &before) || stat(path, &after) ||
++	    before.st_dev != after.st_dev || before.st_ino != after.st_ino)
++		goto out;
++	uci_foreach_element(&p->sections, e) {
++		if (!strcmp(uci_to_section(e)->type, "nlbwmon"))
++			cfg = uci_to_section(e);
++	}
++	if (!cfg)
++		goto out;
++	directory = uci_lookup_option_string(ctx, cfg, "database_directory");
++	generations = uci_lookup_option_string(ctx, cfg, "database_generations");
++	interval = uci_lookup_option_string(ctx, cfg, "database_interval");
++	if (strcmp(directory ?: "/var/lib/nlbwmon", opt.db.directory) ||
++	    strtoul(generations ?: "10", &end, 10) != opt.db.generations || *end ||
++	    interval_pton(interval ?: "1", &spec))
++		goto out;
++	confirmed = spec.type == opt.archive_interval.type &&
++	            spec.base == opt.archive_interval.base &&
++	            spec.value == opt.archive_interval.value;
++out:
++	if (fp)
++		fclose(fp);
++	uci_free_context(ctx);
++	return confirmed;
++}
++
++static void
++prune_history(void)
++{
++	static uint32_t last;
++	static struct db_origin origin;
++	uint32_t current = db_timestamp(gdbh->db);
++	int err;
++
++	if (!opt.db.generations ||
++	    (last == current && origin.dev == gdbh->origin.dev && origin.ino == gdbh->origin.ino) ||
++	    !retention_confirmed())
++		return;
++	err = database_cleanup(gdbh);
++	if (!err) {
++		last = current;
++		origin = gdbh->origin;
++	}
++	else if (err != -EAGAIN)
++		fprintf(stderr, "Unable to prune history: %s\n", strerror(-err));
++}
++
+ static void
+ handle_refresh(struct uloop_timer_type *tm)
+ {
+@@ -137,8 +213,10 @@
+ 	err = database_archive(gdbh);
+ 
+ 	/* database successfully wrapped around and triggered a ct dump */
+-	if (err == -ESTALE)
++	if (err == -ESTALE) {
++		prune_history();
+ 		return;
++	}
+ 
+ 	/* fatal error during database archiving */
+ 	if (err != 0) {
+@@ -155,6 +233,7 @@
+ 		return;
+ 	}
+ 
++	prune_history();
+ 	database_save(gdbh, opt.tempdir, 0, false);
+ }
+ 
+@@ -262,11 +341,13 @@
+ 			break;
+ 
+ 		case 'G':
+-			opt.db.generations = strtoul(optarg, &e, 10);
+-			if (e == optarg || *e != 0) {
++			errno = 0;
++			value = strtoul(optarg, &e, 10);
++			if (e == optarg || *e || errno || value > INT_MAX) {
+ 				fprintf(stderr, "Invalid generations argument: %s\n", optarg);
+ 				return 1;
+ 			}
++			opt.db.generations = value;
+ 			break;
+ 
+ 		case 'I':
+@@ -346,8 +427,6 @@
+ 		return 1;
+ 	}
+ 
+-	database_cleanup();
+-
+ 	gdbh = database_init(&opt.archive_interval, opt.db.prealloc, opt.db.limit);
+ 
+ 	if (!gdbh) {

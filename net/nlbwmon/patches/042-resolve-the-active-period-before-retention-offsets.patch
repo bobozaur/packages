@@ -1,0 +1,182 @@
+--- a/timing.c
++++ b/timing.c
+@@ -21,6 +21,7 @@
+ #include <stdbool.h>
+ #include <endian.h>
+ #include <errno.h>
++#include <limits.h>
+ 
+ #include "timing.h"
+ 
+@@ -66,27 +67,17 @@
+ 	return -ERANGE;
+ }
+ 
+-static void
+-tm_inc_dec(struct tm *tm, bool inc)
++static int
++month_day(int month, int date)
+ {
+-	if (!inc) {
+-		if (tm->tm_mon > 0) {
+-			tm->tm_mon--;
+-		}
+-		else {
+-			tm->tm_mon = 11;
+-			tm->tm_year--;
+-		}
+-	}
+-	else {
+-		if (tm->tm_mon < 11) {
+-			tm->tm_mon++;
+-		}
+-		else {
+-			tm->tm_mon = 0;
+-			tm->tm_year++;
+-		}
+-	}
++	int days = days_in_month(month / 12, month % 12 + 1);
++
++	/* Keep the existing file keys: 0 is the last day, -1 the day before. */
++	if (date <= 0)
++		date += days;
++	if (date < 1)
++		return 1;
++	return date > days ? days : date;
+ }
+ 
+ static int
+@@ -95,60 +86,39 @@
+ 	time_t now = time(NULL);
+ 	struct tm *loc = localtime(&now);
+ 	int date = (int32_t)be32toh(intv->value);
+-	int monthdays;
+-
+-	while (offset != 0) {
+-		if (offset < 0) {
+-			tm_inc_dec(loc, false);
+-			offset++;
+-		}
+-		else {
+-			tm_inc_dec(loc, true);
+-			offset--;
+-		}
+-	}
+-
+-	monthdays = days_in_month(loc->tm_year + 1900, loc->tm_mon + 1);
+-
+-	if (date > 0) {
+-		if (loc->tm_mday < date)
+-			tm_inc_dec(loc, false);
+-	}
+-	else {
+-		if (loc->tm_mday < (date + monthdays))
+-			tm_inc_dec(loc, false);
+-
+-		monthdays = days_in_month(loc->tm_year + 1900, loc->tm_mon + 1);
+-		date += monthdays;
+-
+-		if (date < 1)
+-			date = 1;
++	int month = (loc->tm_year + 1900) * 12 + loc->tm_mon;
+ 
+-		if (date > monthdays)
+-			date = monthdays;
+-	}
++	/* Resolve today's period first. Comparing today's day with a shorter
++	 * offset month could select the active period as its own predecessor. */
++	if (loc->tm_mday < month_day(month, date))
++		month--;
++	if (offset < -month || offset >= 10000 * 12 - month)
++		return 0;
++	month += offset;
+ 
+-	return ((loc->tm_year + 1900) * 10000 +
+-	        (loc->tm_mon  +    1) *   100 +
+-	         date);
++	return month / 12 * 10000 + (month % 12 + 1) * 100 + month_day(month, date);
+ }
+ 
+ static int
+ interval_timestamp_fixed(const struct interval *intv, int offset)
+ {
+-	time_t now, base;
++	time_t base;
+ 	struct tm *loc;
+-	int32_t value;
+-
+-	base = (time_t)be64toh(intv->base);
+-	value = (int32_t)be32toh(intv->value);
+-
+-	now = time(NULL);
+-	now -= now % 86400;
+-	now += offset * (value * 86400);
+-
+-	base = now - ((now - base) % (value * 86400));
++	int64_t value = be32toh(intv->value);
++	int64_t first = be64toh(intv->base) / 86400;
++	int64_t day = time(NULL) / 86400;
++	int64_t phase = (day - first) % value;
++
++	/* Before the reference date C's remainder is negative. Apply the
++	 * offset in days, in 64 bits, only after finding the active interval. */
++	day -= phase < 0 ? phase + value : phase;
++	day += offset * value;
++	if (day < -1970 * 366 || day > (10000 - 1970) * 366)
++		return 0;
++	base = day * 86400;
+ 	loc = localtime(&base);
++	if (!loc || loc->tm_year < -1900 || loc->tm_year >= 8100)
++		return 0;
+ 
+ 	return ((loc->tm_year + 1900) * 10000 +
+ 	        (loc->tm_mon  +    1) *   100 +
+@@ -161,10 +131,11 @@
+ 	unsigned int year, month, mday;
+ 	struct tm loc = { };
+ 	time_t base;
+-	int value;
++	long value;
++	int pos = 0;
+ 	char *e;
+ 
+-	if (sscanf(spec, "%4u-%2u-%2u/%d", &year, &month, &mday, &value) == 4) {
++	if (sscanf(spec, "%4u-%2u-%2u/%n", &year, &month, &mday, &pos) == 3 && pos) {
+ 		if (year < 2000 || year > 3000)
+ 			return -ERANGE;
+ 
+@@ -174,7 +145,9 @@
+ 		if (mday == 0 || mday > days_in_month(year, month))
+ 			return -ERANGE;
+ 
+-		if (value <= 0)
++		errno = 0;
++		value = strtol(spec + pos, &e, 10);
++		if (*e || errno || value <= 0 || value > INT_MAX)
+ 			return -ERANGE;
+ 
+ 		loc.tm_isdst = -1;
+@@ -189,12 +162,12 @@
+ 		intv->value = htobe32(value);
+ 		intv->base  = htobe64(base);
+ 
+-		return 0;
++		return interval_timestamp_fixed(intv, 0) ? 0 : -ERANGE;
+ 	}
+ 
+ 	value = strtol(spec, &e, 10);
+ 
+-	if (e == spec || *e != 0)
++	if (e == spec || *e != 0 || value < -30 || value > 31)
+ 		return -EINVAL;
+ 
+ 	intv->type  = MONTHLY;
+@@ -217,7 +190,7 @@
+ 		loc = localtime(&base);
+ 		snprintf(spec, len, "%04d-%02d-%02d/%d",
+ 		         loc->tm_year + 1900, loc->tm_mon + 1, loc->tm_mday,
+-		         intv->value);
++		         (int32_t)be32toh(intv->value));
+ 		break;
+ 
+ 	case MONTHLY:
