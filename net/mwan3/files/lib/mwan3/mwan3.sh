@@ -260,9 +260,12 @@ mwan3_route_table_available()
 	[ -z "$(printf '%s\n' "$routes" | sed '/^$/d; / proto '"$MWAN3_ROUTE_PROTOCOL"'\( \|$\)/d')" ]
 }
 
-mwan3_route_key()
+# Compare normalized routes in one pass. The first line is the requested
+# route; retain only existing entries with the same routing key.
+mwan3_route_conflicts()
 {
-	printf '%s\n' "$1" | awk '
+	awk '
+		NF == 0 { next }
 		{ dst=$1; from="all"; metric=0; tos=0;
 		  if ($1 ~ /^(unicast|local|broadcast|anycast|multicast|throw|unreachable|prohibit|blackhole|nat|xresolve|failed_policy)$/) {
 		    dst=$2;
@@ -273,7 +276,9 @@ mwan3_route_key()
 		    if ($i == "metric") metric=$(i+1);
 		    if ($i == "tos") tos=$(i+1);
 		  }
-		  print dst, from, metric, tos;
+		  key=dst SUBSEP from SUBSEP metric SUBSEP tos;
+		  if (NR == 1) wanted=key;
+		  else if (key == wanted) print;
 		}'
 }
 
@@ -291,20 +296,19 @@ mwan3_route_change()
 		LOG err "Refusing foreign routes in table $table"
 		return 1
 	}
-	owned=$(printf '%s\n' "$owned" | sed -n '/ proto '"$MWAN3_ROUTE_PROTOCOL"'\( \|$\)/p')
+	owned=$(printf '%s\n' "$owned" | sed -ne "$MWAN3_ROUTE_LINE_EXP") || return 1
 	# Keep an identical copy. On an update, withdraw only our exact old route
 	# to this destination; an exclusive add preserves an intervening producer.
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
-		[ "$(printf '%s\n' "$line" | sed -ne "$MWAN3_ROUTE_LINE_EXP")" = "$route" ] && return 0
+		[ "$line" = "$route" ] && return 0
 	done <<EOF
 $owned
 EOF
 	if [ "$action" = replace ]; then
+		owned=$(printf '%s\n%s\n' "$route" "$owned" | mwan3_route_conflicts) || return 1
 		while IFS= read -r line; do
 			[ -n "$line" ] || continue
-			[ "$(mwan3_route_key "$line")" = "$(mwan3_route_key "$route")" ] || continue
-			line=$(printf '%s\n' "$line" | sed -ne "$MWAN3_ROUTE_LINE_EXP") || return 1
 			$IP route del table "$table" $line proto "$MWAN3_ROUTE_PROTOCOL" || return 1
 		done <<EOF
 $owned

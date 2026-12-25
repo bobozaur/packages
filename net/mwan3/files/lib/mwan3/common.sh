@@ -197,8 +197,12 @@ s/^12[[:space:]]/failed_policy /
 	# remove unsupported flags, expiry and source based routing modifiers
 	config_get_bool source_routing globals source_routing 0
 	[ $source_routing -eq 1 ] && unset source_routing
-	route_modifiers="s/offload//; s/ dead / /; s/ dead$/ /;"
+	# Flags are separate tokens; preserve names such as dev offload0 and
+	# dev offload while removing the following transient route flags.
+	route_modifiers="s/ dev / dev=/g; s/ offload / /; s/ offload$/ /;"
+	route_modifiers="$route_modifiers s/ dead / /; s/ dead$/ /;"
 	route_modifiers="$route_modifiers s/ linkdown / /; s/ linkdown$/ /;"
+	route_modifiers="$route_modifiers s/ dev=/ dev /g;"
 	route_modifiers="$route_modifiers s/expires [0-9]\+sec//;"
 	route_modifiers="$route_modifiers s/error [0-9]\+//;"
 	MWAN3_ROUTE_LINE_EXP="${route_types}s/ proto [^ ]*//; $route_modifiers ${source_routing:+s/default\(.*\) from [^ ]*/default\1/;} s/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//; p"
