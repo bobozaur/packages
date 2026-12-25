@@ -134,6 +134,7 @@ ipv6
 '
 
 PROTO_STRINGS='
+cd
 username
 password
 cert_password
@@ -162,10 +163,22 @@ proto_openvpn_init_config() {
 	option_builder add "$OPENVPN_LIST" list
 }
 
+openvpn_workdir() {
+	local config_file cd_dir
+
+	json_get_var cd_dir cd ''
+	if [ -z "$cd_dir" ]; then
+		json_get_var config_file config ''
+		cd_dir="${config_file%/*}"
+		[ -n "$cd_dir" ] && [ "$cd_dir" != "$config_file" ] || cd_dir="/"
+	fi
+	openvpn_option "cd '$cd_dir'"
+}
+
 proto_openvpn_setup() {
 	local config="$1"
 	local conf_file="/var/run/openvpn.$config.conf"
-	local exec_params cd_dir cp_file auth_file script_security tmp_dir
+	local exec_params cp_file auth_file script_security tmp_dir
 
 	exec_params=
 
@@ -174,11 +187,7 @@ proto_openvpn_setup() {
 	json_get_var ovpnproto ovpnproto
 	[ -n "$ovpnproto" ] && openvpn_option "proto $ovpnproto"
 
-	json_get_var config_file config
-	# shellcheck disable=SC2154
-	cd_dir="${config_file%/*}"
-	[ -n "$cd_dir" ] && [ "$cd_dir" != "$config_file" ] || cd_dir="/"
-	openvpn_option "cd '$cd_dir'"
+	openvpn_workdir
 	openvpn_option "status /var/run/openvpn.$config.status"
 	openvpn_option "syslog openvpn_$config"
 	json_get_var tmp_dir tmp_dir

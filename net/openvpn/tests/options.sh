@@ -47,4 +47,15 @@ chroot '/tmp'
 client-config-dir '/tmp'
 tls-export-cert '/tmp'
 tmp-dir '/tmp'" ]
+
+# LuCI can move a profile while its relative includes remain in place.
+build '{"config":"/etc/openvpn/external config/example.ovpn"}' || exit 1
+openvpn_workdir
+[ "$exec_params" = "cd '/etc/openvpn/external config'" ]
+build '{"config":"/etc/openvpn/test/profile-1.cfg","cd":"/etc/openvpn/external config"}' || exit 1
+openvpn_workdir
+[ "$exec_params" = "cd '/etc/openvpn/external config'" ]
+build '{}' || exit 1
+openvpn_workdir
+[ "$exec_params" = "cd '/'" ]
 echo 'OpenVPN option generation passed'
