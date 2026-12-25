@@ -145,6 +145,25 @@ assert s['crontab'].count('recheck') == 2
 s, events = invoke(s, 'forcestop', '@entry[0]')
 assert not changed(events)
 
+# sysupgrade restores the old crontab without running the package upgrade
+# hook. The next boundary must work without any configuration change.
+s = fixture(now='1 23:00')
+entry(s, name='@entry[0]')
+s['crontab'] = f'# retained\n5 6 * * 2 {SCRIPT} stop entry:cfg001abc\n'
+s, events = invoke(s, 'startup')
+assert s['crontab'].startswith('# retained\n') and 'entry:cfg001abc' not in s['crontab']
+origin = next(line.split()[-1] for line in s['crontab'].splitlines() if ' stop ' in line)
+assert origin.startswith('anonymous:0:')
+s['now'] = '2 6:05'
+s, events = invoke(s, 'stop', origin)
+assert changed(events) and s['config']['wireless.radio0.disabled'] == '1'
+
+# A bad later entry must not publish half a schedule.
+unchanged = s['crontab']
+entry(s, name='bad', stop='25:00')
+s, events = invoke(s, 'cron-only', status=1)
+assert s['crontab'] == unchanged and ['crontab', '-'] not in events
+
 # Anonymous names and positions are both reusable. Removing an earlier
 # section must not give an old retry the replacement's force policy.
 s = fixture(now='1 12:00', clients=True)

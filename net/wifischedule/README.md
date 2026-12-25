@@ -36,7 +36,9 @@ Stop and ForceStop commands remain available with scheduling disabled; a pending
 manual graceful stop retains that ownership when it rechecks.
 
 Package upgrades rebuild cron jobs using current section identities without
-changing radio state. Named entries and manual stops retain their pending
+changing radio state. Startup also refreshes jobs restored by sysupgrade
+before applying the current time window. A failed schedule conversion leaves
+the previous table in place. Named entries and manual stops retain their pending
 rechecks. Jobs for anonymous entries expire when the schedule configuration
 changes, since deleting an entry can reuse its position. Rebuild jobs with
 `wifi_schedule.sh cron-only` after editing UCI directly. Legacy retries
