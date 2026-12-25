@@ -1,0 +1,284 @@
+Subject: [PATCH] nlbwmon: preserve period totals across late mounts
+
+The configured directory can accept writes before the backing drive
+appears. Pin its identity during commit, merge a new period into a late
+mount once and prevent an unmount from adding that base a second time.
+Keep the identity in temporary recovery snapshots across daemon restarts.
+Leave the format of persistent periods unchanged.
+
+--- a/database.h
++++ b/database.h
+@@ -81,9 +81,17 @@
+ 	struct record records[];
+ };
+ 
++/* Directory that supplied the live period, in network byte order. */
++struct db_origin {
++	uint64_t dev;
++	uint64_t ino;
++};
++
+ struct dbhandle {
+ 	bool prealloc;
+ 	bool pristine;
++	bool provisional;
++	struct db_origin origin;
+ 	uint32_t limit;
+ 	uint32_t size;
+ 	uint32_t off;
+--- a/database.c
++++ b/database.c
+@@ -42,8 +42,34 @@
+ 
+ struct dbhandle *gdbh = NULL;
+ 
+-/* Only in the temporary 0.db header. YYYYMMDD never uses this bit. */
++/* Only in the temporary 0.db header. YYYYMMDD never uses these bits. */
+ #define RECOVERY_UNMERGED (1U << 31)
++#define RECOVERY_ORIGIN (1U << 30)
++#define RECOVERY_PROVISIONAL (1U << 29)
++
++/* Pin the directory for one operation. An overmount during a commit must
++ * not redirect the rename to a directory we have never read. */
++static int
++database_directory(const char *path, char *pinned, size_t len,
++                   struct db_origin *origin)
++{
++	struct stat st;
++	int fd, err;
++
++	fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++	if (fd < 0)
++		return -errno;
++	if (fstat(fd, &st)) {
++		err = -errno;
++		close(fd);
++		return err;
++	}
++
++	origin->dev = htobe64(st.st_dev);
++	origin->ino = htobe64(st.st_ino);
++	snprintf(pinned, len, "/proc/self/fd/%d", fd);
++	return fd;
++}
+ 
+ static int
+ database_cmp_index(const void *k1, const void *k2, void *ptr)
+@@ -327,6 +353,9 @@
+ 	for (i = 0; i < db_entries(h->db); i++)
+ 		if (gzwrite(gz, &h->db->records[i], db_recsize) != db_recsize)
+ 			goto error;
++	if ((db_timestamp(h->db) & RECOVERY_ORIGIN) &&
++	    gzwrite(gz, &h->origin, sizeof(h->origin)) != sizeof(h->origin))
++		goto error;
+ 	goto out;
+ 
+ error:
+@@ -359,6 +388,9 @@
+ 	for (i = 0; !err && i < db_entries(h->db); i++)
+ 		if (fwrite(&h->db->records[i], db_recsize, 1, fp) != 1)
+ 			err = -errno;
++	if (!err && (db_timestamp(h->db) & RECOVERY_ORIGIN) &&
++	    fwrite(&h->origin, sizeof(h->origin), 1, fp) != 1)
++		err = -errno;
+ 	if (fclose(fp) && !err)
+ 		err = -errno;
+ 	return err;
+@@ -428,8 +460,14 @@
+ 	 * belong to this period if the daemon restarts after a boundary. */
+ 	if (timestamp)
+ 		h->db->timestamp = htobe32(timestamp);
+-	else if (h->pristine)
+-		h->db->timestamp |= htobe32(RECOVERY_UNMERGED);
++	else {
++		if (h->pristine)
++			h->db->timestamp |= htobe32(RECOVERY_UNMERGED);
++		if (h->origin.ino)
++			h->db->timestamp |= htobe32(RECOVERY_ORIGIN);
++		if (h->provisional)
++			h->db->timestamp |= htobe32(RECOVERY_PROVISIONAL);
++	}
+ 	err = compress ? database_save_gzip(h, fd) : database_save_plain(h, fd);
+ 	h->db->timestamp = old_timestamp;
+ 	if (!err && fsync(fd))
+@@ -479,6 +517,7 @@
+                       uint32_t max_entries)
+ {
+ 	struct database hdr;
++	struct db_origin origin;
+ 	struct record rec;
+ 	uint32_t entries, i;
+ 	gzFile gz;
+@@ -513,6 +552,13 @@
+ 				goto out;
+ 		}
+ 	}
++	if (!timestamp && (db_timestamp(&hdr) & RECOVERY_ORIGIN)) {
++		err = database_gzread(gz, &origin, sizeof(origin));
++		if (err)
++			goto out;
++		if (h)
++			h->origin = origin;
++	}
+ 	if (gzgetc(gz) != -1) {
+ 		err = -ERANGE;
+ 		goto out;
+@@ -565,6 +611,18 @@
+ 		err = -ERANGE;
+ 		goto out;
+ 	}
++	if (!timestamp && (db_timestamp(db) & RECOVERY_ORIGIN)) {
++		struct db_origin origin;
++		size_t off = sizeof(*db) + (size_t)entries * db_recsize;
++
++		if (filesize - off != sizeof(origin) ||
++		    pread(fd, &origin, sizeof(origin), off) != sizeof(origin)) {
++			err = -EIO;
++			goto out;
++		}
++		if (h)
++			h->origin = origin;
++	}
+ 	if (max_entries && entries > max_entries) {
+ 		err = -EFBIG;
+ 		goto out;
+@@ -616,14 +674,23 @@
+ database_load(struct dbhandle *h, const char *path, uint32_t timestamp)
+ {
+ 	struct dbhandle *staged = NULL;
++	char pinned[48];
+ 	uint64_t capacity;
+ 	uint32_t i;
+-	int err;
++	int fd = -1, err;
+ 
+ 	if (h) {
+ 		staged = database_init(&h->db->interval, false, h->limit);
+ 		if (!staged)
+ 			return -ENOMEM;
++		if (timestamp) {
++			fd = database_directory(path, pinned, sizeof(pinned), &staged->origin);
++			if (fd < 0) {
++				err = fd;
++				goto out;
++			}
++			path = pinned;
++		}
+ 	}
+ 	err = database_read(staged, path, timestamp, 0);
+ 	if (err || !h)
+@@ -648,32 +715,47 @@
+ 		database_insert(h, &staged->db->records[i]);
+ 	/* Legacy recovery files stored zero. Keep the initialized period for
+ 	 * those; newer snapshots include the original counter timestamp. */
++	h->origin = staged->origin;
+ 	h->pristine = !timestamp && (db_timestamp(staged->db) & RECOVERY_UNMERGED);
+-	if (h->pristine)
+-		staged->db->timestamp &= ~htobe32(RECOVERY_UNMERGED);
++	h->provisional = !timestamp && (db_timestamp(staged->db) & RECOVERY_PROVISIONAL);
++	if (!timestamp)
++		staged->db->timestamp &= ~htobe32(RECOVERY_UNMERGED | RECOVERY_ORIGIN |
++		                                  RECOVERY_PROVISIONAL);
+ 	if (staged->db->timestamp)
+ 		h->db->timestamp = staged->db->timestamp;
+ out:
++	if (fd >= 0)
++		close(fd);
+ 	if (staged)
+ 		database_free(staged);
+ 	return err;
+ }
+ 
+-int
+-database_commit(struct dbhandle *h)
++static int
++database_commit_to(struct dbhandle *h, const char *path, struct db_origin origin)
+ {
+ 	uint32_t timestamp = db_timestamp(h->db);
+ 	char recovery[PATH_MAX];
+ 	bool compress = false;
++	bool changed = h->origin.ino && (origin.dev != h->origin.dev ||
++	                                origin.ino != h->origin.ino);
+ 	int pending, err;
+ 
+-	/* A late mount can expose a period after accounting has started.
+-	 * Include its counters in both copies before publishing either. */
+-	if (h->pristine) {
+-		err = database_load(h, opt.db.directory, timestamp);
++	/* A new period may have been published on the underlying filesystem
++	 * before the real database was mounted. Fold those increments into
++	 * the mounted period once. Never add an old base again on unmount. */
++	if (changed && !h->provisional)
++		return -EXDEV;
++	if (h->pristine || changed) {
++		err = database_load(h, path, timestamp);
+ 		if (err && err != -ENOENT)
+ 			return err;
++		if (err == -ENOENT) {
++			h->pristine = true;
++			h->provisional = !h->origin.ino || (!changed && h->provisional);
++		}
+ 	}
++	h->origin = origin;
+ 
+ 	/* Startup prefers 0.db. Supersede an older recovery file first so
+ 	 * a crash between the persistent rename and unlink cannot undo it.
+@@ -692,7 +774,7 @@
+ 			return err;
+ 	}
+ 
+-	err = database_save(h, opt.db.directory, timestamp, opt.db.compress);
++	err = database_save(h, path, timestamp, opt.db.compress);
+ 	if (err && pending && h->pristine) {
+ 		/* No publication. A mount appearing before restart may still
+ 		 * contain a different base for these increments. */
+@@ -708,6 +790,21 @@
+ 	return err;
+ }
+ 
++int
++database_commit(struct dbhandle *h)
++{
++	struct db_origin origin;
++	char pinned[48];
++	int fd, err;
++
++	fd = database_directory(opt.db.directory, pinned, sizeof(pinned), &origin);
++	if (fd < 0)
++		return fd;
++	err = database_commit_to(h, pinned, origin);
++	close(fd);
++	return err;
++}
++
+ uint32_t
+ database_retention_cutoff(void)
+ {
+@@ -780,6 +877,8 @@
+ 		h->db->entries = 0;
+ 		h->db->timestamp = htobe32(next_ts);
+ 		h->pristine = true;
++		h->provisional = false;
++		h->origin = (struct db_origin){};
+ 
+ 		database_reindex(h);
+ 
+--- a/README.md
++++ b/README.md
+@@ -134,8 +134,14 @@
+ snapshot exists, the daemon updates it before publishing the period and
+ removes it after a successful commit. A failed recovery update blocks the
+ commit so a restart cannot restore an older snapshot over newer totals.
+-Temporary snapshots distinguish new increments awaiting a late-mounted
+-database from complete totals. Persistent database files are unchanged.
++Temporary snapshots record the storage directory's device and inode.
++If a new period is first written to an empty directory before a drive is
++mounted there, its increments are merged once into the mounted period.
++After loading an existing period or switching directories, further storage
++changes fail the commit. Restore the original mount to resume saving.
++This avoids counting the same history twice. Files on persistent storage
++retain their original format. Older snapshots have no directory identity;
++their first commit assumes the configured directory is the original one.
+ After a successful write, failure to remove an identical temporary copy
+ is logged and the next accounting period may start normally.
+ 
