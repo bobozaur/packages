@@ -1,0 +1,91 @@
+Subject: [PATCH] Check archive retention with the native cleanup cutoff
+
+Allow a restore to reject expired periods before stopping the running
+daemon. Keep the existing standalone -V behavior when -G is omitted.
+
+Upstream-Status: Pending
+---
+--- a/database.h
++++ b/database.h
+@@ -111,6 +111,7 @@
+ int database_load(struct dbhandle *h, const char *path, uint32_t timestamp);
+ 
+ int database_archive(struct dbhandle *h);
++uint32_t database_retention_cutoff(void);
+ int database_cleanup(void);
+ 
+ void database_free(struct dbhandle *h);
+--- a/database.c
++++ b/database.c
+@@ -618,6 +618,15 @@
+ 	return err;
+ }
+ 
++uint32_t
++database_retention_cutoff(void)
++{
++	if (!opt.db.generations)
++		return 0;
++
++	return interval_timestamp(&opt.archive_interval, -opt.db.generations);
++}
++
+ int
+ database_cleanup(void)
+ {
+@@ -635,7 +644,7 @@
+ 		return -errno;
+ 
+ 	errno = 0;
+-	timestamp = interval_timestamp(&opt.archive_interval, -opt.db.generations);
++	timestamp = database_retention_cutoff();
+ 
+ 	while ((entry = readdir(d)) != NULL) {
+ 		if (entry->d_type != DT_REG)
+--- a/nlbwmon.c
++++ b/nlbwmon.c
+@@ -334,8 +334,20 @@
+ 		}
+ 	}
+ 
++	if (!opt.archive_interval.type) {
++		if (!check_only)
++			fprintf(stderr, "No interval specified; assuming 1st of month\n");
++		interval_pton("1", &opt.archive_interval);
++	}
++
+ 	/* Validate an archive without starting an owner or changing stored data. */
+ 	if (check_only) {
++		if (check_timestamp >= 20000101 &&
++		    check_timestamp <= database_retention_cutoff()) {
++			fprintf(stderr, "Database period %u is outside retention\n",
++			        check_timestamp);
++			return 1;
++		}
+ 		err = database_load(NULL, opt.db.directory, check_timestamp);
+ 		if (err)
+ 			fprintf(stderr, "Unable to validate database %u: %s\n",
+@@ -343,11 +355,6 @@
+ 		return err ? 1 : 0;
+ 	}
+ 
+-	if (!opt.archive_interval.type) {
+-		fprintf(stderr, "No interval specified; assuming 1st of month\n");
+-		interval_pton("1", &opt.archive_interval);
+-	}
+-
+ 	uloop_init();
+ 
+ 	err = rmkdir(opt.db.directory);
+--- a/README.md
++++ b/README.md
+@@ -37,7 +37,8 @@
+ <dt>-V YYYYMMDD</dt>
+ <dd>Validate the specified stored period in the directory selected by -o and
+ exit. This uses the database loader without starting the daemon or modifying
+-database files. A nonzero exit status reports missing or invalid input.</dd>
++database files. With -G and -I it also rejects periods that startup would
++remove. A nonzero exit status reports missing, expired or invalid input.</dd>
+ 
+ <dt>-p /path/to/protocol-file</dt>
+ <dd>Protocol description file, used to distinguish traffic streams by IP protocol number and port.</dd>
