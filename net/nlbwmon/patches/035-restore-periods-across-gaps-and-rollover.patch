@@ -1,0 +1,198 @@
+Subject: [PATCH] Restore accounting periods across gaps, restart and rollover
+
+Load a restored period before adding new counters at rollover. Preserve
+the originating period in the temporary recovery database too, so a
+restart across midnight takes the same path. Continue reading existing
+zero-stamped recovery snapshots.
+
+List the active handle first, even before its first save, followed by
+retained history found on disk. A missing month is not an end marker.
+
+--- a/database.c
++++ b/database.c
+@@ -421,7 +421,10 @@
+ 	}
+ 
+ 	old_timestamp = h->db->timestamp;
+-	h->db->timestamp = htobe32(timestamp);
++	/* A recovery snapshot has a fixed name (0.db), but its counters still
++	 * belong to this period if the daemon restarts after a boundary. */
++	if (timestamp)
++		h->db->timestamp = htobe32(timestamp);
+ 	err = compress ? database_save_gzip(h, fd) : database_save_plain(h, fd);
+ 	h->db->timestamp = old_timestamp;
+ 	if (!err && fsync(fd))
+@@ -483,7 +486,7 @@
+ 	if (err)
+ 		goto out;
+ 	if (be32toh(hdr.magic) != MAGIC || hdr.interval.type == 0 ||
+-	    db_timestamp(&hdr) != timestamp) {
++	    (timestamp && db_timestamp(&hdr) != timestamp)) {
+ 		err = -EINVAL;
+ 		goto out;
+ 	}
+@@ -514,8 +517,10 @@
+ 		err = zerr == Z_ERRNO ? -errno : -EIO;
+ 		goto out;
+ 	}
+-	if (h)
++	if (h) {
++		h->db->timestamp = hdr.timestamp;
+ 		h->pristine = false;
++	}
+ out:
+ 	zerr = database_gzclose(gz);
+ 	return err ? err : zerr;
+@@ -547,7 +552,7 @@
+ 
+ 	entries = db_entries(db);
+ 	if (be32toh(db->magic) != MAGIC || db->interval.type == 0 ||
+-	    db_timestamp(db) != timestamp) {
++	    (timestamp && db_timestamp(db) != timestamp)) {
+ 		err = -EINVAL;
+ 		goto out;
+ 	}
+@@ -569,6 +574,7 @@
+ 		if (err)
+ 			goto out;
+ 	}
++	h->db->timestamp = db->timestamp;
+ 	h->pristine = false;
+ out:
+ 	if (db != MAP_FAILED)
+@@ -635,6 +641,10 @@
+ 	}
+ 	for (i = 0; i < db_entries(staged->db); i++)
+ 		database_insert(h, &staged->db->records[i]);
++	/* Legacy recovery files stored zero. Keep the initialized period for
++	 * those; newer snapshots include the original counter timestamp. */
++	if (staged->db->timestamp)
++		h->db->timestamp = staged->db->timestamp;
+ 	h->pristine = false;
+ out:
+ 	if (staged)
+@@ -713,9 +723,18 @@
+ 		h->off = 0;
+ 		h->db->entries = 0;
+ 		h->db->timestamp = htobe32(next_ts);
++		h->pristine = true;
+ 
+ 		database_reindex(h);
+ 
++		/* The next period may already exist after a restore or a clock
++		 * correction. Merge it before the first live update. On failure,
++		 * pristine still prevents overwriting it on a later save. */
++		err = database_load(h, opt.db.directory, next_ts);
++		if (err && err != -ENOENT)
++			fprintf(stderr, "Unable to load period %u: %s\n",
++			        next_ts, strerror(-err));
++
+ 		/* carry over yet open streams to new database */
+ 		err = nfnetlink_dump(true);
+ 
+--- a/nlbwmon.c
++++ b/nlbwmon.c
+@@ -129,6 +129,8 @@
+ 	if (sig == SIGTERM && !err) {
+ 		snprintf(path, sizeof(path), "%s/0.db", opt.tempdir);
+ 		unlink(path);
++		snprintf(path, sizeof(path), "%s/0.db.gz", opt.tempdir);
++		unlink(path);
+ 	}
+ 	else {
+ 		temp_err = database_save(gdbh, opt.tempdir, 0, false);
+--- a/socket.c
++++ b/socket.c
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include <stdio.h>
++#include <dirent.h>
+ #include <errno.h>
+ #include <unistd.h>
+ #include <string.h>
+@@ -76,7 +77,7 @@
+ 			return -EINVAL;
+ 	}
+ 
+-	if (timestamp == 0) {
++	if (timestamp == 0 || timestamp == db_timestamp(gdbh->db)) {
+ 		h = gdbh;
+ 	}
+ 	else {
+@@ -112,29 +113,44 @@
+ }
+ 
+ static int
+-handle_list(int sock, const char *arg)
++period_file(const struct dirent *entry)
+ {
+-	int err;
+-	int delta = 0;
+-	uint32_t timestamp;
+-
+-	while (true) {
+-		timestamp = interval_timestamp(&opt.archive_interval, delta--);
+-		err = database_load(NULL, opt.db.directory, timestamp);
+-
+-		if (err) {
+-			if (-err != ENOENT)
+-				fprintf(stderr, "Corrupted database detected: %d (%s)\n",
+-				        timestamp, strerror(-err));
++	const char *name = entry->d_name;
+ 
+-			break;
+-		}
++	return strspn(name, "0123456789") == 8 &&
++	       (!strcmp(name + 8, ".db") || !strcmp(name + 8, ".db.gz"));
++}
+ 
++static int
++handle_list(int sock, const char *arg)
++{
++	uint32_t current = db_timestamp(gdbh->db), last = current;
++	uint32_t cutoff = database_retention_cutoff();
++	struct dirent **files;
++	int n, err = 0;
++
++	/* LuCI selects the first period as live, even before its first commit.
++	 * Backups can be sparse and retention can be unlimited. Walk the files
++	 * newest first rather than guessing how many intervals to probe. */
++	n = scandir(opt.db.directory, &files, period_file, alphasort);
++	if (n < 0)
++		return -errno;
++	if (send_data(sock, &current, sizeof(current)) != sizeof(current))
++		err = -errno;
++
++	while (n > 0) {
++		uint32_t timestamp = strtoul(files[--n]->d_name, NULL, 10);
++		free(files[n]);
++		if (err || timestamp >= last || timestamp <= cutoff || timestamp < 20000101)
++			continue;
++		last = timestamp;
++		if (database_validate(opt.db.directory, timestamp, 0))
++			continue;
+ 		if (send_data(sock, &timestamp, sizeof(timestamp)) != sizeof(timestamp))
+-			return -errno;
++			err = -errno;
+ 	}
+-
+-	return 0;
++	free(files);
++	return err;
+ }
+ 
+ static int
+--- a/README.md
++++ b/README.md
+@@ -125,7 +125,9 @@
+ Output stats in CSV format.
+ 
+ #### list
+-List available databases.  Select a database to read from, and specify it with the -t option.
++List the live period followed by available historical databases, newest first.
++The live period is available before its first commit. Gaps in stored history are
++allowed. Select a period to read with the -t option.
+ 
+ #### commit
+ Write data stored in memory to database file.  Use just before a reboot for example.
