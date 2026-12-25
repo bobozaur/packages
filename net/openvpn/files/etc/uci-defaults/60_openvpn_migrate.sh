@@ -1,70 +1,44 @@
 #!/bin/sh
 
-OPENVPN_PKG="/etc/config/openvpn"
-NETWORK_PKG="/etc/config/network"
+[ -f /etc/config/openvpn ] || exit 0
 
-[ -f "$OPENVPN_PKG" ] || exit 0
+# Read both packages once. UCI owns quoting, list order and atomic publication;
+# a failed migration leaves this defaults script in place for the next boot.
+ucode - <<'EOF'
+'use strict';
+import { cursor } from 'uci';
 
-awk '
-function section_exists(name) {
-	cmd = "uci -q get network." name " >/dev/null 2>&1"
-	return (system(cmd) == 0)
+function enabled(value) {
+	return type(value) == 'string' && match(value, /^(1|on|true|yes|enabled)$/);
 }
 
-function option_enabled(name, option, cmd, value, extra, result) {
-	cmd = "uci -q get openvpn." name "." option
-	result = (cmd | getline value)
-	if (result != 1 || (cmd | getline extra) > 0)
-		value = ""
-	close(cmd)
-	return value ~ /^(1|on|true|yes|enabled)$/ ? 1 : 0
-}
+const uci = cursor();
+const legacy = uci.get_all('openvpn');
+const network = uci.get_all('network');
+if (!legacy || !network)
+	die('Unable to load OpenVPN or network settings\n');
 
-BEGIN {
-	in_section=0
-	secname = ""
-}
+let changed = false;
+for (let name, section in legacy) {
+	// Only named instances have a stable netifd interface identity.
+	if (section['.type'] != 'openvpn' || section['.anonymous'] || name in network)
+		continue;
 
-/^config[ \t]+openvpn[ \t]+/ {
-	# get section name
-	secname = $3
-	gsub(/'\''/, "", secname)
+	const auto = enabled(section.enable) || enabled(section.enabled);
+	if (!uci.set('network', name, 'interface') ||
+	    !uci.set('network', name, 'proto', 'openvpn') ||
+	    !uci.set('network', name, 'auto', auto ? '1' : '0'))
+		die(`Unable to create OpenVPN interface ${name}\n`);
 
-	if (section_exists(secname)) {
-		in_section=0
-		next
+	for (let key, value in section) {
+		if (substr(key, 0, 1) == '.' || key == 'enable' || key == 'enabled' || key == 'auto')
+			continue;
+		if (!uci.set('network', name, key == 'proto' ? 'ovpnproto' : key, value))
+			die(`Unable to migrate OpenVPN option ${name}.${key}\n`);
 	}
-
-	in_section=1
-
-	sub(/^config[ \t]+openvpn/, "config interface")
-	print
-	print "\toption proto '\''openvpn'\''"
-	print "\toption auto '\''" (option_enabled(secname, "enable") || option_enabled(secname, "enabled")) "'\''"
-	next
+	changed = true;
 }
 
-# Start of another section
-/^config[ \t]+/ {
-	in_section=0
-}
-
-# Inside openvpn section, rename proto
-in_section && /^[ \t]*option[ \t]+proto[ \t]/ {
-	sub(/option[ \t]+proto/, "option ovpnproto")
-	print
-	next
-}
-
-# The legacy enable flags have been translated to netifd auto.
-in_section && /^[ \t]*option[ \t]+enable(d)?[ \t]/ {
-	next
-}
-
-# Inside openvpn section; copy as-is
-in_section {
-	print
-}
-' "$OPENVPN_PKG" >> "$NETWORK_PKG"
-
-exit 0
+if (changed && !uci.commit('network'))
+	die('Unable to commit migrated OpenVPN interfaces\n');
+EOF

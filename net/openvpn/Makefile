@@ -10,7 +10,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=openvpn
 
 PKG_VERSION:=2.7.7
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_SOURCE_URL:=\
 	https://build.openvpn.net/downloads/releases/ \
@@ -36,7 +36,7 @@ define Package/openvpn/Default
   URL:=https://openvpn.net/community/
   SUBMENU:=VPN
   MENU:=1
-  DEPENDS:=+kmod-tun \
+  DEPENDS:=+kmod-tun +ucode-mod-uci \
 	   +!(BUSYBOX_CONFIG_IP&&BUSYBOX_CONFIG_FEATURE_IP_LINK):ip \
 	   +libcap-ng \
 	   +OPENVPN_$(1)_ENABLE_LZO:liblzo \
