@@ -44,8 +44,6 @@ minidlna_create_config() {
 
 	{ [ -z "$interface" ] || [ -z "$port" ]; } && return 1
 
-	mkdir -p /var/etc || return 1
-	{
 	echo "# this file is generated automatically, don't edit"
 
 	echo "port=$port"
@@ -68,36 +66,49 @@ minidlna_create_config() {
 	minidlna_cfg_addstr "$cfg" root_container '.'
 	minidlna_cfg_addstr "$cfg" uuid
 	config_list_foreach "$cfg" "media_dir" minidlna_cfg_add_media_dir
-	} > "$MINIDLNA_CONFIG_FILE"
 }
 
 start_service() {
-	local enabled
+	local enabled type
 	local db_dir
 	local user
-	local val
+	local val config tmp
 
-	config_load 'minidlna'
+	# rc.common publishes even an empty instance set after a return.
+	# Only an explicitly disabled configuration should stop the daemon.
+	config_load 'minidlna' || exit 1
+	config_get type config TYPE
+	[ "$type" = minidlna ] || exit 1
 	config_get_bool enabled config 'enabled' '0'
 
-	[ "$enabled" -gt 0 ] || return 1
+	[ "$enabled" -gt 0 ] || return 0
 
 	config_get val "config" uuid
 	[ -n "$val" ] || {
-		val="$(cat /proc/sys/kernel/random/uuid)" || return 1
-		uci set "minidlna.config.uuid=$val" && uci commit minidlna || return 1
+		val="$(cat /proc/sys/kernel/random/uuid)" || exit 1
+		uci set "minidlna.config.uuid=$val" && uci commit minidlna || exit 1
 		# Use the committed identity in this first generated configuration too.
 		config_set config uuid "$val"
 	}
 
-	minidlna_create_config config || return 1
+	config="$(minidlna_create_config config)" || exit 1
 
 	config_get db_dir config 'db_dir' '/var/run/minidlna'
 	config_get user config 'user' 'minidlna'
 
 	[ -d "$db_dir" ] || {
-		mkdir -m 755 -p "$db_dir" || return 1
-		chown "$user":"$user" "$db_dir" || return 1
+		mkdir -m 755 -p "$db_dir" || exit 1
+		chown "$user":"$user" "$db_dir" || {
+			rmdir "$db_dir"
+			exit 1
+		}
+	}
+
+	mkdir -p /var/etc || exit 1
+	tmp="$(mktemp "$MINIDLNA_CONFIG_FILE.XXXXXX")" || exit 1
+	printf '%s\n' "$config" > "$tmp" && mv -f "$tmp" "$MINIDLNA_CONFIG_FILE" || {
+		rm -f "$tmp"
+		exit 1
 	}
 
 	procd_open_instance
