@@ -66,30 +66,29 @@ option_builder() {
 					esac
 					;;
 				file)
-					case "$f" in
-						# Resolve inline values below before writing these.
-						askpass|auth_user_pass) continue ;;
-						# These hooks are always wrapped at level 3.
-						up|down|route_up|route_pre_down|tls_crypt_v2_verify)
-							[ "${script_security:-3}" != 3 ] || continue
-							;;
-						http_proxy_user_pass)
-							json_get_var v "$f"
-							[ -z "$v" ] || openvpn_option "http-proxy-user-pass '$v'"
-							continue
-							;;
-					esac
+					# Resolve inline values and wrapped hooks in setup.
+					case "$f" in askpass|auth_user_pass) continue ;; esac
+					if [ "${script_security:-3}" = 3 ]; then
+						case "$f" in
+							up|down|route_up|route_pre_down|tls_crypt_v2_verify)
+								continue ;;
+							learn_address|client_connect|client_crresponse|client_disconnect|auth_user_pass_verify)
+								[ "$mode" = server ] && continue ;;
+							ipchange)
+								if [ "$client" = 1 ] || [ "$tls_client" = 1 ]; then continue; fi ;;
+							tls_verify)
+								if [ "$tls_client" = 1 ] || [ "$tls_server" = 1 ]; then continue; fi ;;
+						esac
+					fi
 					json_get_var v "$f"
 					[ -n "$v" ] || continue
+					# OpenVPN resolves paths after --cd. A file test in
+					# netifd's working directory can drop the whole profile.
 					case "$f" in
-						# OpenVPN resolves directories relative to --cd and
-						# reports invalid paths. Never silently omit them.
-						capath|chroot|client_config_dir|tls_export_cert|tmp_dir)
-							openvpn_option "${f//_/-} '$v'" ;;
 						auth_user_pass_verify)
-							[ -f "$v" ] && openvpn_option "auth-user-pass-verify '$v' via-file" ;;
+							openvpn_option "auth-user-pass-verify '$v' via-file" ;;
 						*)
-							[ -f "$v" ] && openvpn_option "${f//_/-} '$v'" ;;
+							openvpn_option "${f//_/-} '$v'" ;;
 					esac
 					;;
 				list)
@@ -169,8 +168,10 @@ openvpn_workdir() {
 	json_get_var cd_dir cd ''
 	if [ -z "$cd_dir" ]; then
 		json_get_var config_file config ''
-		cd_dir="${config_file%/*}"
-		[ -n "$cd_dir" ] && [ "$cd_dir" != "$config_file" ] || cd_dir="/"
+		case "$config_file" in
+			/*/*) cd_dir="${config_file%/*}" ;;
+			*) cd_dir="/" ;;
+		esac
 	fi
 	openvpn_option "cd '$cd_dir'"
 }
@@ -179,6 +180,7 @@ proto_openvpn_setup() {
 	local config="$1"
 	local conf_file="/var/run/openvpn.$config.conf"
 	local exec_params cp_file auth_file script_security tmp_dir
+	local mode client tls_client tls_server
 
 	exec_params=
 
@@ -196,7 +198,7 @@ proto_openvpn_setup() {
 	json_get_var ALLOW_DEPRECATED allow_deprecated
 	[ -z "$ALLOW_DEPRECATED" ] && ALLOW_DEPRECATED=0
 
-	json_get_var script_security script_security
+	json_get_vars script_security mode client tls_client tls_server
 
 	option_builder build "$OPENVPN_BOOLS" bool
 	option_builder build "$OPENVPN_UINTS" uinteger
@@ -230,8 +232,7 @@ proto_openvpn_setup() {
 	if [ "${script_security:-3}" -eq 3 ]; then
 		local ipv6
 		local up down route_up route_pre_down
-		local client tls_client tls_server
-		local tls_crypt_v2_verify mode learn_address client_connect
+		local tls_crypt_v2_verify learn_address client_connect
 		local client_crresponse client_disconnect auth_user_pass_verify
 
 		logger -t "openvpn(proto)" \
@@ -242,7 +243,7 @@ proto_openvpn_setup() {
 		[ -n "$script_security" ] || openvpn_option "script-security 3"
 
 		json_get_vars up down route_up route_pre_down
-		json_get_vars tls_crypt_v2_verify mode learn_address client_connect
+		json_get_vars tls_crypt_v2_verify learn_address client_connect
 		json_get_vars client_crresponse client_disconnect auth_user_pass_verify
 
 		json_get_vars ipv6
@@ -285,7 +286,6 @@ proto_openvpn_setup() {
 			}
 		}
 
-		json_get_vars client tls_client tls_server
 		if [ "$client" = 1 ] || [ "$tls_client" = 1 ]; then
 			openvpn_option "ipchange '/usr/libexec/openvpn-hotplug'"
 			json_get_var ipchange ipchange

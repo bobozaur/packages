@@ -50,11 +50,34 @@ tmp-dir '/tmp'" ]
 
 # LuCI can move a profile while its relative includes remain in place.
 build '{"config":"/etc/openvpn/external config/example.ovpn"}' || exit 1
+[ "$exec_params" = "config '/etc/openvpn/external config/example.ovpn'" ]
+exec_params=
 openvpn_workdir
 [ "$exec_params" = "cd '/etc/openvpn/external config'" ]
 build '{"config":"/etc/openvpn/test/profile-1.cfg","cd":"/etc/openvpn/external config"}' || exit 1
+exec_params=
 openvpn_workdir
 [ "$exec_params" = "cd '/etc/openvpn/external config'" ]
+build '{"config":"site.conf","cd":"/etc/openvpn/team","ca":"certs/ca.pem","dh":"none"}' || exit 1
+[ "$exec_params" = "ca 'certs/ca.pem'
+config 'site.conf'
+dh 'none'" ]
+exec_params=
+openvpn_workdir
+[ "$exec_params" = "cd '/etc/openvpn/team'" ]
+build '{"config":"team/site.conf"}' || exit 1
+exec_params=
+openvpn_workdir
+[ "$exec_params" = "cd '/'" ]
+mode=server
+tls_server=1
+build '{"client_connect":"on-connect","tls_verify":"on-verify","auth_user_pass_verify":"verify"}' || exit 1
+[ -z "$exec_params" ]
+script_security=2
+build '{"client_connect":"on-connect","tls_verify":"on-verify","auth_user_pass_verify":"verify"}' || exit 1
+[ "$exec_params" = "auth-user-pass-verify 'verify' via-file
+client-connect 'on-connect'
+tls-verify 'on-verify'" ]
 build '{}' || exit 1
 openvpn_workdir
 [ "$exec_params" = "cd '/'" ]
