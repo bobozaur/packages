@@ -1,0 +1,492 @@
+Subject: [PATCH] usteer: only schedule accepted transitions to usable targets
+
+The presence of another radio does not imply a neighbor report is
+available. A pointer-size check always passed even with an empty list.
+Both band steering and directed roaming scheduled a kick before knowing
+whether hostapd could send the request.
+
+Share request handling and require an eligible neighbor and successful
+ubus reply. Keep query replies independent. Honor the configured policy:
+level 2 signals imminent disassociation, level 3 adds the hostapd timer
+and only level 4 also schedules a local kick. Do not restart a live
+countdown with a second transition. Convert milliseconds to beacon
+intervals in TU and avoid truncating long timers or wrapping short ones.
+
+Keep the existing station update interval when a zero value is supplied.
+It is the tick used to compute every steering interval.
+
+Upstream-Status: Pending
+---
+--- a/usteer.h
++++ b/usteer.h
+@@ -269,7 +269,6 @@
+ 	uint8_t roam_tries;
+ 	uint64_t roam_event;
+ 	uint64_t roam_transition_request_validity_end;
+-	uint64_t roam_transition_start;
+ 	uint64_t roam_kick;
+ 	uint64_t roam_scan_start;
+ 	uint64_t roam_scan_timeout_start;
+@@ -345,8 +344,19 @@
+ 
+ int usteer_local_node_get_beacon_interval(struct usteer_local_node *ln);
+ 
++#define USTEER_BTM_VALIDITY_MS 10000
++
++/* One beacon interval is expressed in 1024 us time units. */
++static inline uint32_t usteer_btm_intervals(struct usteer_local_node *ln, uint32_t ms)
++{
++	uint64_t period = (uint64_t)usteer_local_node_get_beacon_interval(ln) * 128;
++
++	return DIV_ROUND_UP((uint64_t)ms * 125, period);
++}
++
+ bool usteer_policy_node_below_max_assoc(struct usteer_node *node);
+ bool usteer_policy_can_perform_roam(struct sta_info *si);
++void usteer_policy_request_roam(struct sta_info *si, struct usteer_node *target);
+ 
+ void usteer_band_steering_perform_steer(struct usteer_local_node *ln);
+ void usteer_band_steering_sta_update(struct sta_info *si);
+@@ -355,19 +365,9 @@
+ void usteer_ubus_init(struct ubus_context *ctx);
+ void usteer_ubus_kick_client(struct sta_info *si, uint32_t kick_reason_code);
+ int usteer_ubus_trigger_client_scan(struct sta_info *si);
+-int usteer_ubus_band_steering_request(struct sta_info *si,
+-                                      uint8_t dialog_token,
+-                                      bool disassoc_imminent,
+-                                      uint32_t disassoc_timer,
+-                                      bool abridged,
+-                                      uint8_t validity_period);
+-int usteer_ubus_bss_transition_request(struct sta_info *si,
+-                                       uint8_t dialog_token,
+-                                       bool disassoc_imminent,
+-                                       uint32_t disassoc_timer,
+-                                       bool abridged,
+-                                       uint8_t validity_period,
+-                                       struct usteer_node *target_node);
++void usteer_ubus_reply_bss_tm_query(struct sta_info *si, uint8_t token);
++int usteer_ubus_request_transition(struct sta_info *si, struct usteer_node *target,
++				   bool imminent, uint16_t timer);
+ 
+ struct sta *usteer_sta_get(const uint8_t *addr, bool create);
+ void usteer_sta_update_config(void);
+--- a/sta.c
++++ b/sta.c
+@@ -108,11 +108,10 @@
+ 
+ 	avl_for_each_element(&stations, sta, avl) {
+ 		usteer_sta_update_aggressiveness(sta);
+-		if (sta->aggressiveness >= 2)
++		if (sta->aggressiveness == 4)
+ 			continue;
+-		/* An advisory/disabled policy must not retain our pending kick.
+-		 * An imminent-disassociation timer already sent to hostapd has
+-		 * its own lifetime and is not revoked by this local update.
++		/* Only level 4 requests a forced kick by usteer. A timer
++		 * already sent to hostapd has its own lifetime.
+ 		 */
+ 		list_for_each_entry(si, &sta->nodes, list)
+ 			si->kick_time = 0;
+@@ -197,6 +196,7 @@
+ {
+ 	si->connected = STA_NOT_CONNECTED;
+ 	si->kick_time = 0;
++	si->roam_transition_request_validity_end = 0;
+ 	si->connected_since = 0;
+ 	usteer_sta_info_update_timeout(si, config.local_sta_timeout);
+ }
+--- a/band_steering.c
++++ b/band_steering.c
+@@ -55,7 +55,7 @@
+ 	if (strcmp(ln->node.ssid, node->ssid))
+ 		return false;
+ 
+-	if (node->freq < 4000)
++	if (node->freq < 4000 || !node->rrm_nr)
+ 		return false;
+ 
+ 	if (!usteer_policy_node_below_max_assoc(node))
+@@ -83,8 +83,6 @@
+ {
+ 	unsigned int min_count = DIV_ROUND_UP(config.band_steering_interval, config.local_sta_update);
+ 	struct sta_info *si;
+-	uint32_t disassoc_timer;
+-	uint32_t validity_period;
+ 
+ 	if (!config.band_steering_interval)
+ 		return;
+@@ -116,30 +114,8 @@
+ 			continue;
+ 		}
+ 
+-		/* Skip if in validity period */
+-		if (current_time < si->roam_transition_request_validity_end)
+-			continue;
+-
+-		if (si->bss_transition) {
+-			/* Zero is reserved and causes stations to discard the request.
+-			 * Keep the token with this station/BSS owner and skip it on wrap.
+-			 */
+-			if (!++si->bss_transition_dialog_token)
+-				si->bss_transition_dialog_token++;
+-			si->roam_transition_request_validity_end = current_time + 10000;
+-			validity_period = 10000 / usteer_local_node_get_beacon_interval(ln); /* ~ 10 seconds */
+-			if (si->sta->aggressiveness >= 2) {
+-				if (!si->kick_time)
+-					si->kick_time = current_time + config.roam_kick_delay;
+-				if (si->sta->aggressiveness >= 3)
+-					disassoc_timer = (si->kick_time - current_time) / usteer_local_node_get_beacon_interval(ln);
+-				else
+-					disassoc_timer = 0;
+-				usteer_ubus_band_steering_request(si, si->bss_transition_dialog_token, true, disassoc_timer, true, validity_period);
+-			} else
+-				usteer_ubus_band_steering_request(si, si->bss_transition_dialog_token, false, 0, true, validity_period);
+-		}
++		usteer_policy_request_roam(si, NULL);
+ 
+ 		si->band_steering.below_snr = false;
+ 	}
+-}
+\ No newline at end of file
++}
+--- a/policy.c
++++ b/policy.c
+@@ -321,12 +321,42 @@
+ 	return candidate;
+ }
+ 
+-static bool
+-usteer_roam_trigger_sm(struct usteer_local_node *ln, struct sta_info *si)
++void
++usteer_policy_request_roam(struct sta_info *si, struct usteer_node *target)
++{
++	struct usteer_local_node *ln = container_of(si->node, struct usteer_local_node, node);
++	uint32_t level = si->sta->aggressiveness;
++	uint32_t delay = config.roam_kick_delay;
++	uint64_t validity = USTEER_BTM_VALIDITY_MS;
++	uint32_t timer = 0;
++
++	if (!si->bss_transition || !level || level > 4)
++		return;
++
++	if (level >= 3 && delay) {
++		timer = usteer_btm_intervals(ln, delay);
++		if (timer > UINT16_MAX)
++			return;
++		validity = (uint64_t)timer * usteer_local_node_get_beacon_interval(ln) * 128 / 125;
++		if (validity < USTEER_BTM_VALIDITY_MS)
++			validity = USTEER_BTM_VALIDITY_MS;
++	}
++
++	if (usteer_ubus_request_transition(si, target, level >= 2, timer))
++		return;
++
++	/* A second request would restart hostapd's disassociation timer.
++	 * Only level 4 also asks usteer to enforce the deadline locally.
++	 */
++	si->roam_transition_request_validity_end = current_time + validity;
++	if (level == 4)
++		si->kick_time = current_time + delay;
++}
++
++static void
++usteer_roam_trigger_sm(struct sta_info *si)
+ {
+ 	struct sta_info *candidate;
+-	uint32_t disassoc_timer;
+-	uint32_t validity_period;
+ 	struct uevent ev = {
+ 		.si_cur = si,
+ 	};
+@@ -367,48 +397,12 @@
+ 		break;
+ 
+ 	case ROAM_TRIGGER_SCAN_DONE:
+-		/* Roaming time over, switch back to ROAM_TRIGGER_IDLE */
+-		if (si->roam_transition_start && current_time - si->roam_transition_start > config.roam_kick_delay) {
+-			si->roam_transition_start = 0;
+-			usteer_roam_set_state(si, ROAM_TRIGGER_IDLE, &ev);
+-			break;
+-		}
+-
+ 		candidate = usteer_roam_sm_found_better_node(si, &ev, ROAM_TRIGGER_SCAN_DONE);
+-		/* Kick back in case no better node is found */
+-		if (!candidate) {
+-			usteer_roam_set_state(si, ROAM_TRIGGER_IDLE, &ev);
+-			break;
+-		}
+-
+-		if (!candidate->node->rrm_nr)
+-			MSG(VERBOSE, "Candidates node rrm nr not returned from hostapd. Neighbor list empty!");
+-
+-		if (!si->roam_transition_start)
+-			si->roam_transition_start = current_time;
+-		si->roam_transition_request_validity_end = current_time + 10000;
+-		validity_period = 10000 / usteer_local_node_get_beacon_interval(ln); /* ~ 10 seconds */
+-		if (si->sta->aggressiveness >= 2) {
+-			if (!si->kick_time)
+-				si->kick_time = current_time + config.roam_kick_delay;
+-			if (si->sta->aggressiveness >= 3)
+-				disassoc_timer = (si->kick_time - current_time) / usteer_local_node_get_beacon_interval(ln);
+-			else
+-				disassoc_timer = 0;
+-			usteer_ubus_bss_transition_request(si, 1, true, disassoc_timer, true, validity_period, candidate->node);
+-			/* Countdown end */
+-			if (disassoc_timer < validity_period) {
+-				si->roam_transition_start = 0;
+-				usteer_roam_set_state(si, ROAM_TRIGGER_IDLE, &ev);
+-			}
+-		} else {
+-			usteer_ubus_bss_transition_request(si, 1, false, 0, true, validity_period, candidate->node);
+-			usteer_roam_set_state(si, ROAM_TRIGGER_IDLE, &ev);
+-		}
++		if (candidate)
++			usteer_policy_request_roam(si, candidate->node);
++		usteer_roam_set_state(si, ROAM_TRIGGER_IDLE, &ev);
+ 		break;
+ 	}
+-
+-	return false;
+ }
+ 
+ bool usteer_policy_can_perform_roam(struct sta_info *si)
+@@ -487,12 +481,7 @@
+ 			continue;
+ 		}
+ 
+-		/*
+-		 * If the state machine kicked a client, other clients should wait
+-		 * until the next turn
+-		 */
+-		if (usteer_roam_trigger_sm(ln, si))
+-			return;
++		usteer_roam_trigger_sm(si);
+ 	}
+ }
+ 
+--- a/local_node.c
++++ b/local_node.c
+@@ -745,13 +745,10 @@
+ 	struct usteer_node *node;
+ 	struct sta_info *si;
+ 	struct sta *sta;
+-	uint8_t validity_period;
+ 
+ 	ln = container_of(timeout, struct usteer_local_node, bss_tm_queries_timeout);
+ 	node = &ln->node;
+ 
+-	validity_period = 10000 / usteer_local_node_get_beacon_interval(ln); /* ~ 10 seconds */
+-
+ 	list_for_each_entry_safe(query, tmp, &ln->bss_tm_queries, list) {
+ 		sta = usteer_sta_get(query->sta_addr, false);
+ 		if (!sta)
+@@ -761,7 +758,7 @@
+ 		if (!si)
+ 			continue;
+ 
+-		usteer_ubus_bss_transition_request(si, query->dialog_token, false, 0, true, validity_period, NULL);
++		usteer_ubus_reply_bss_tm_query(si, query->dialog_token);
+ 	}
+ 
+ 	/* Free pending queries we can not handle */
+--- a/ubus.c
++++ b/ubus.c
+@@ -279,6 +279,12 @@
+ 			if (!tb[i])
+ 				continue;
+ 
++			/* Other intervals use zero to disable the feature. This
++			 * one is the base tick; keep the default or previous tick.
++			 */
++			if (i == CFG_local_sta_update && !blobmsg_get_u32(tb[i]))
++				continue;
++
+ 			*config_data[i].ptr.U32 = blobmsg_get_u32(tb[i]);
+ 			break;
+ 		case CFG_ARRAY_CB:
+@@ -617,7 +623,7 @@
+ 	};
+ 	struct blob_attr *tb[3];
+ 
+-	if (!node->rrm_nr)
++	if (node->disabled || !node->rrm_nr)
+ 		return false;
+ 
+ 	if (strcmp(ln->ssid, node->ssid) != 0)
+@@ -629,24 +635,11 @@
+ 	blobmsg_parse_array(policy, ARRAY_SIZE(tb), tb,
+ 			    blobmsg_data(node->rrm_nr),
+ 			    blobmsg_data_len(node->rrm_nr));
+-	if (!tb[2])
++	if (!tb[2] || blobmsg_data_len(tb[2]) < 2)
+ 		return false;
+ 
+-	blobmsg_add_field(&b, BLOBMSG_TYPE_STRING, "",
+-			  blobmsg_data(tb[2]),
+-			  blobmsg_data_len(tb[2]));
+-	
+-	return true;
+-}
+-
+-static void
+-usteer_ubus_disassoc_add_neighbor(struct sta_info *si, struct usteer_node *node)
+-{
+-	void *c;
+-
+-	c = blobmsg_open_array(&b, "neighbors");
+-	usteer_add_nr_entry(si->node, node);
+-	blobmsg_close_array(&b, c);
++	return !blobmsg_add_field(&b, BLOBMSG_TYPE_STRING, "",
++				  blobmsg_data(tb[2]), blobmsg_data_len(tb[2]));
+ }
+ 
+ static void
+@@ -657,6 +650,8 @@
+ 	void *c;
+ 
+ 	c = blobmsg_open_array(&b, "neighbors");
++	if (!c)
++		return;
+ 	for_each_local_node(node) {
+ 		if (i >= config.max_neighbor_reports)
+ 			break;
+@@ -680,76 +675,71 @@
+ 	blobmsg_close_array(&b, c);
+ }
+ 
+-int usteer_ubus_bss_transition_request(struct sta_info *si,
+-                                       uint8_t dialog_token,
+-                                       bool disassoc_imminent,
+-                                       uint32_t disassoc_timer,
+-                                       bool abridged,
+-                                       uint8_t validity_period,
+-                                       struct usteer_node *target_node)
++static int
++usteer_transition_init(struct sta_info *si, uint8_t token, bool imminent, uint16_t timer)
+ {
+ 	struct usteer_local_node *ln = container_of(si->node, struct usteer_local_node, node);
++	uint32_t validity = usteer_btm_intervals(ln, USTEER_BTM_VALIDITY_MS);
+ 
+-	blob_buf_init(&b, 0);
+-	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
+-	blobmsg_add_u32(&b, "dialog_token", dialog_token);
+-	blobmsg_add_u8(&b, "disassociation_imminent", disassoc_imminent);
+-	if (disassoc_imminent) {
+-		blobmsg_add_u32(&b, "disassociation_timer", disassoc_timer);
+-		blobmsg_add_u32(&b, "reassoc_delay", config.reassociation_delay);
+-	}
+-	blobmsg_add_u8(&b, "abridged", abridged);
+-	blobmsg_add_u32(&b, "validity_period", validity_period);
+-	blobmsg_add_u32(&b, "mbo_reason", 5);
+-
+-	if (!target_node) {
+-		/* Add all known neighbors if no specific target set */
+-		MSG(VERBOSE, "roaming station " MAC_ADDR_FMT " without target\n", MAC_ADDR_DATA(si->sta->addr));
+-		usteer_ubus_disassoc_add_neighbors(si);
+-	} else {
+-		MSG(VERBOSE, "roaming station " MAC_ADDR_FMT " to " MAC_ADDR_FMT " (%s) disassociation timer %u, signal %d\n", MAC_ADDR_DATA(si->sta->addr), MAC_ADDR_DATA(target_node->bssid), usteer_node_name(target_node), disassoc_timer, si->signal);
+-		usteer_ubus_disassoc_add_neighbor(si, target_node);
+-	}
+-	return ubus_invoke(ubus_ctx, ln->obj_id, "bss_transition_request", b.head, NULL, 0, 100);
++	if (blob_buf_init(&b, 0) ||
++	    blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr)) < 0 ||
++	    blobmsg_add_u32(&b, "dialog_token", token) ||
++	    blobmsg_add_u8(&b, "disassociation_imminent", imminent) ||
++	    blobmsg_add_u8(&b, "abridged", true) ||
++	    blobmsg_add_u32(&b, "validity_period", validity > UINT8_MAX ? UINT8_MAX : validity) ||
++	    blobmsg_add_u32(&b, "mbo_reason", 5))
++		return -1;
++	if (imminent && (blobmsg_add_u32(&b, "disassociation_timer", timer) ||
++			 blobmsg_add_u32(&b, "reassoc_delay", config.reassociation_delay)))
++		return -1;
++	return 0;
++}
++
++void
++usteer_ubus_reply_bss_tm_query(struct sta_info *si, uint8_t token)
++{
++	struct usteer_local_node *ln = container_of(si->node, struct usteer_local_node, node);
++
++	/* A station's query owns its dialog token and can have no neighbors. */
++	if (usteer_transition_init(si, token, false, 0))
++		return;
++	usteer_ubus_disassoc_add_neighbors(si);
++	ubus_invoke(ubus_ctx, ln->obj_id, "bss_transition_request", b.head, NULL, 0, 100);
+ }
+ 
+-int usteer_ubus_band_steering_request(struct sta_info *si,
+-                                      uint8_t dialog_token,
+-                                      bool disassoc_imminent,
+-                                      uint32_t disassoc_timer,
+-                                      bool abridged,
+-                                      uint8_t validity_period)
++int
++usteer_ubus_request_transition(struct sta_info *si, struct usteer_node *target,
++			       bool imminent, uint16_t timer)
+ {
+ 	struct usteer_local_node *ln = container_of(si->node, struct usteer_local_node, node);
+ 	struct usteer_node *node;
++	bool found = false;
+ 	void *c;
+ 
+-	blob_buf_init(&b, 0);
+-	blobmsg_printf(&b, "addr", MAC_ADDR_FMT, MAC_ADDR_DATA(si->sta->addr));
+-	blobmsg_add_u32(&b, "dialog_token", dialog_token);
+-	blobmsg_add_u8(&b, "disassociation_imminent", disassoc_imminent);
+-	if (disassoc_imminent) {
+-		blobmsg_add_u32(&b, "disassociation_timer", disassoc_timer);
+-		blobmsg_add_u32(&b, "reassoc_delay", config.reassociation_delay);
+-	}
+-	blobmsg_add_u8(&b, "abridged", abridged);
+-	blobmsg_add_u32(&b, "validity_period", validity_period);
+-	blobmsg_add_u32(&b, "mbo_reason", 5);
++	if (!++si->bss_transition_dialog_token)
++		si->bss_transition_dialog_token++;
++	if (usteer_transition_init(si, si->bss_transition_dialog_token, imminent, timer))
++		return UBUS_STATUS_UNKNOWN_ERROR;
+ 
+ 	c = blobmsg_open_array(&b, "neighbors");
+-	for_each_local_node(node) {
+-		if (!usteer_band_steering_is_target(ln, node))
+-			continue;
+-	
+-		usteer_add_nr_entry(si->node, node);
+-		MSG(DEBUG, "band steering station " MAC_ADDR_FMT " adding neighbor " MAC_ADDR_FMT " (%s)\n", MAC_ADDR_DATA(si->sta->addr), MAC_ADDR_DATA(node->bssid), usteer_node_name(node));
++	if (!c)
++		return UBUS_STATUS_UNKNOWN_ERROR;
++	if (target) {
++		found = usteer_add_nr_entry(si->node, target);
++	} else {
++		for_each_local_node(node) {
++			if (usteer_band_steering_is_target(ln, node) &&
++			    usteer_add_nr_entry(si->node, node))
++				found = true;
++		}
+ 	}
+ 	blobmsg_close_array(&b, c);
+-	if (sizeof(si->node) > 0) {
+-		MSG(VERBOSE, "band steering station " MAC_ADDR_FMT " disassociation timer %u, signal %d, dialog token %u\n", MAC_ADDR_DATA(si->sta->addr), disassoc_timer, si->signal, dialog_token);
+-		return ubus_invoke(ubus_ctx, ln->obj_id, "bss_transition_request", b.head, NULL, 0, 100);
+-	} else
+-		MSG(VERBOSE, "band steering no targets found for station " MAC_ADDR_FMT "\n", MAC_ADDR_DATA(si->sta->addr));
++	if (!found)
++		return UBUS_STATUS_NOT_FOUND;
++
++	MSG(VERBOSE, "steering station " MAC_ADDR_FMT " timer %u, signal %d, dialog token %u\n",
++	    MAC_ADDR_DATA(si->sta->addr), timer, si->signal, si->bss_transition_dialog_token);
++	return ubus_invoke(ubus_ctx, ln->obj_id, "bss_transition_request", b.head, NULL, 0, 100);
+ }
+ 
+ int usteer_ubus_trigger_link_measurement(struct sta_info *si)
+--- a/openwrt/usteer/files/etc/config/usteer
++++ b/openwrt/usteer/files/etc/config/usteer
+@@ -111,7 +111,8 @@
+ 	# Minimum time (ms) between client roaming trigger attempts
+ 	#option roam_trigger_interval 60000
+ 
+-	# Timeout (ms) for client roam requests. usteer will kick the client after this times out.
++	# Disassociation delay (ms) at levels 3 and 4. At level 4, usteer
++	# also enforces the deadline locally after hostapd accepts the request.
+ 	#option roam_kick_delay 10000
+ 
+ 	# Minimum signal strength difference until AP steering policy is active
