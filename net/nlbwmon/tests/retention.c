@@ -28,6 +28,8 @@ int nfnetlink_dump(bool insert)
 	return 0;
 }
 
+void nfnetlink_flush_pending(void) {}
+
 static void configure(int generations)
 {
 	FILE *fp = fopen("config", "w");

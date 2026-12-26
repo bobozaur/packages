@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: ISC
-# Run against the prepared nlbwmon source with host libubox, libuci and zlib.
+# Run against the prepared source with host libubox, libuci, libnl and zlib.
 set -eu
 
 src=${1:?usage: storage.sh path/to/patched/nlbwmon}
@@ -10,6 +10,14 @@ trap 'rm -rf "$work"' EXIT
 ${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -I"$src" \
 	"$(dirname "$0")/calendar.c" "$src/timing.c" -Wl,--wrap=time -o "$work/calendar"
 "$work/calendar"
+
+nl=${LIBNL_FLAGS:-$(pkg-config --cflags --libs libnl-genl-3.0)}
+# The flags contain separate search paths and libraries.
+# shellcheck disable=SC2086
+${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -I"$src" \
+	"$(dirname "$0")/events.c" "$src/database.c" "$src/timing.c" \
+	$nl -lubox -lz -o "$work/events"
+"$work/events"
 
 ${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -I"$src" \
 	"$(dirname "$0")/protocols.c" "$src/protocol.c" -lubox -luci -o "$work/protocols"

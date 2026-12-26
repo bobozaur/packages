@@ -1,0 +1,294 @@
+--- a/nfnetlink.c
++++ b/nfnetlink.c
+@@ -20,6 +20,7 @@
+ #include <stdio.h>
+ #include <stdbool.h>
+ #include <errno.h>
++#include <string.h>
+ 
+ #include <netlink/netlink.h>
+ #include <netlink/genl/genl.h>
+@@ -34,6 +35,7 @@
+ #include "neigh.h"
+ 
+ 
++static LIST_HEAD(pending_inserts);
+ static uint32_t n_pending_inserts = 0;
+ static struct nl_sock *nl = NULL;
+ static struct uloop_fd ufd = { };
+@@ -71,40 +73,46 @@
+ 
+ 
+ struct delayed_record {
++	struct list_head list;
+ 	struct uloop_timeout timeout;
+ 	struct record record;
+ };
+ 
+ static void
+-database_insert_immediately(struct record *r)
++finish_insert(struct delayed_record *dr)
+ {
+-	if (r->count != 0)
+-		database_insert(gdbh, r);
+-	else
+-		database_update(gdbh, r);
++	struct record *r = &dr->record;
++
++	lookup_macaddr(r->family, &r->src_addr.in6, &r->src_mac.ea);
++	database_insert(gdbh, r);
++	list_del(&dr->list);
++	n_pending_inserts--;
++	free(dr);
+ }
+ 
+ static void
+ database_insert_delayed_cb(struct uloop_timeout *t)
+ {
+-	int err;
+-	struct delayed_record *dr;
+-
+-	dr = container_of(t, struct delayed_record, timeout);
+-	err = update_macaddr(dr->record.family, &dr->record.src_addr.in6);
++	struct delayed_record *dr = container_of(t, struct delayed_record, timeout);
+ 
+-	if (err == 0)
+-		lookup_macaddr(dr->record.family, &dr->record.src_addr.in6,
+-		               &dr->record.src_mac.ea);
++	update_macaddr(dr->record.family, &dr->record.src_addr.in6);
++	finish_insert(dr);
++}
+ 
+-	database_insert_immediately(&dr->record);
+-	free(dr);
++void
++nfnetlink_flush_pending(void)
++{
++	struct delayed_record *dr, *tmp;
+ 
+-	if (n_pending_inserts > 0)
+-		n_pending_inserts--;
++	/* Commit already collected traffic in its own period. Use the cache
++	 * instead of blocking shutdown on a neighbour probe per record. */
++	list_for_each_entry_safe(dr, tmp, &pending_inserts, list) {
++		uloop_timeout_cancel(&dr->timeout);
++		finish_insert(dr);
++	}
+ }
+ 
+-static int
++static bool
+ database_insert_delayed(struct record *r)
+ {
+ 	struct delayed_record *dr;
+@@ -113,21 +121,25 @@
+ 	 * of pending insertions to the configured database limit */
+ 	if (opt.db.limit > 0 && n_pending_inserts >= opt.db.limit) {
+ 		fprintf(stderr, "Too many pending MAC address lookups\n");
+-		database_insert_immediately(r);
+-		return -ENOSPC;
++		return false;
+ 	}
+ 
+ 	dr = calloc(1, sizeof(*dr));
+ 
+ 	if (!dr)
+-		return -ENOMEM;
++		return false;
+ 
+ 	dr->record = *r;
+ 	dr->timeout.cb = database_insert_delayed_cb;
+ 
+-	n_pending_inserts++;
++	if (uloop_timeout_set(&dr->timeout, 500)) {
++		free(dr);
++		return false;
++	}
+ 
+-	return uloop_timeout_set(&dr->timeout, 500) ? -EEXIST : 0;
++	list_add_tail(&dr->list, &pending_inserts);
++	n_pending_inserts++;
++	return true;
+ }
+ 
+ static bool
+@@ -177,8 +189,64 @@
+ 	return false;
+ }
+ 
++/* Only a period rollover counts connections from a dump. The same socket
++ * can deliver a NEW notification for one of them, in either order. The
++ * aggregate database key is shared by many connections and CTA_ID alone
++ * can collide, so keep the original tuple until this dump finishes. */
++struct rollover_stream {
++	struct avl_node node;
++	uint32_t id;
++	uint16_t len;
++	uint8_t tuple[];
++};
++
++static int
++stream_cmp(const void *ka, const void *kb, void *priv)
++{
++	const struct rollover_stream *a = ka, *b = kb;
++
++	if (a->id != b->id)
++		return a->id < b->id ? -1 : 1;
++	if (a->len != b->len)
++		return a->len - b->len;
++	return memcmp(a->tuple, b->tuple, a->len);
++}
++
++static bool
++first_stream(struct avl_tree *seen, struct nlattr **attr)
++{
++	struct nlattr *tuple = attr[CTA_TUPLE_ORIG];
++	struct rollover_stream *stream;
++
++	if (!attr[CTA_ID] || nla_len(attr[CTA_ID]) != sizeof(uint32_t))
++		return true;
++
++	stream = malloc(sizeof(*stream) + nla_len(tuple));
++	if (!stream)
++		return true;
++
++	stream->node.key = stream;
++	stream->id = nla_get_u32(attr[CTA_ID]);
++	stream->len = nla_len(tuple);
++	memcpy(stream->tuple, nla_data(tuple), stream->len);
++	if (!avl_insert(seen, &stream->node))
++		return true;
++
++	free(stream);
++	return false;
++}
++
++static void
++free_streams(struct avl_tree *seen)
++{
++	struct rollover_stream *stream, *tmp;
++
++	avl_remove_all_elements(seen, stream, node, tmp)
++		free(stream);
++}
++
+ static void
+-parse_event(void *reply, int len, bool carry_over)
++parse_event(void *reply, int len, struct avl_tree *carry_over)
+ {
+ 	int err;
+ 	struct nlmsghdr *hdr;
+@@ -274,22 +342,26 @@
+ 			continue;
+ 		}
+ 
++		r.count = htobe64(is_new && (carry_over ? first_stream(carry_over, attr) : !dump));
++		if (!r.count && !r.in_pkts && !r.out_pkts && !r.in_bytes && !r.out_bytes)
++			continue;
++
+ 		if (!lookup_protocol(r.proto, be16toh(r.dst_port))) {
+ 			r.proto = 0;
+ 			r.dst_port = 0;
+ 		}
+ 
+-		r.count = htobe64(is_new && (!dump || carry_over));
+-
+ 		if (is_new)
+ 			update_macaddr(r.family, &r.src_addr.in6);
+ 
+ 		err = lookup_macaddr(r.family, &r.src_addr.in6, &r.src_mac.ea);
+ 
+-		if (is_new && err == -ENOENT)
+-			database_insert_delayed(&r);
+-		else
+-			database_insert_immediately(&r);
++		if (is_new && err == -ENOENT && database_insert_delayed(&r))
++			continue;
++
++		/* A protocol or MAC change can introduce a new aggregate key
++		 * midstream. Keep the counter delta without inventing a NEW. */
++		database_insert(gdbh, &r);
+ 	}
+ }
+ 
+@@ -310,7 +382,7 @@
+ 		if (len <= 0)
+ 			break;
+ 
+-		parse_event(msg, len, false);
++		parse_event(msg, len, NULL);
+ 		free(msg);
+ 	}
+ }
+@@ -319,8 +391,7 @@
+ handle_dump(struct nl_msg *msg, void *arg)
+ {
+ 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+-	bool *allow_insert = arg;
+-	parse_event(hdr, hdr->nlmsg_len, *allow_insert);
++	parse_event(hdr, hdr->nlmsg_len, arg);
+ 	return NL_SKIP;
+ }
+ 
+@@ -409,8 +480,9 @@
+ }
+ 
+ int
+-nfnetlink_dump(bool allow_insert)
++nfnetlink_dump(bool carry_over)
+ {
++	struct avl_tree seen;
+ 	struct nl_msg *req = NULL;
+ 	struct nl_cb *cb = NULL;
+ 	struct nlattr *tuple, *ip, *proto;
+@@ -491,7 +563,7 @@
+ 
+ 	nla_nest_end(req, tuple);
+ 
+-	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, handle_dump, &allow_insert);
++	nl_cb_set(cb, NL_CB_VALID, NL_CB_CUSTOM, handle_dump, carry_over ? &seen : NULL);
+ 	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, handle_finish, &err);
+ 	nl_cb_set(cb, NL_CB_ACK, NL_CB_CUSTOM, handle_ack, &err);
+ 	nl_cb_set(cb, NL_CB_SEQ_CHECK, NL_CB_CUSTOM, handle_seq, NULL);
+@@ -500,6 +572,9 @@
+ 	if (nl_send_auto_complete(nl, req) < 0)
+ 		goto err;
+ 
++	if (carry_over)
++		avl_init(&seen, stream_cmp, false, NULL);
++
+ 	for (err = 1; err > 0; ) {
+ 		ret = nl_recvmsgs(nl, cb);
+ 
+@@ -510,6 +585,8 @@
+ 		}
+ 	}
+ 
++	if (carry_over)
++		free_streams(&seen);
+ 	errno = -err;
+ 
+ err:
+--- a/nfnetlink.h
++++ b/nfnetlink.h
+@@ -25,6 +25,7 @@
+ 
+ 
+ int nfnetlink_connect(int bufsize);
+-int nfnetlink_dump(bool allow_insert);
++int nfnetlink_dump(bool carry_over);
++void nfnetlink_flush_pending(void);
+ 
+ #endif /* __NFNETLINK_H__ */
+--- a/database.c
++++ b/database.c
+@@ -869,6 +869,9 @@
+ 	char pinned[48];
+ 	int fd, err;
+ 
++	if (h == gdbh)
++		nfnetlink_flush_pending();
++
+ 	fd = database_directory(opt.db.directory, pinned, sizeof(pinned), &origin);
+ 	if (fd < 0)
+ 		return fd;

@@ -23,6 +23,8 @@ int __wrap_interval_timestamp(const struct interval *intv, int offset)
 	return period;
 }
 
+void nfnetlink_flush_pending(void) {}
+
 int nfnetlink_dump(bool insert)
 {
 	assert(insert);
