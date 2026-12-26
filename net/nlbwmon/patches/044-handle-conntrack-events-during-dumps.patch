@@ -1,0 +1,75 @@
+--- a/nfnetlink.c
++++ b/nfnetlink.c
+@@ -178,7 +178,7 @@
+ }
+ 
+ static void
+-parse_event(void *reply, int len, bool allow_insert, bool update_mac)
++parse_event(void *reply, int len, bool carry_over)
+ {
+ 	int err;
+ 	struct nlmsghdr *hdr;
+@@ -195,6 +195,15 @@
+ 	uint8_t orig_proto, reply_proto;
+ 
+ 	for (hdr = reply; nlmsg_ok(hdr, len); hdr = nlmsg_next(hdr, &len)) {
++		bool dump = hdr->nlmsg_flags & NLM_F_MULTI;
++		bool is_new = NFNL_MSG_TYPE(hdr->nlmsg_type) == IPCTNL_MSG_CT_NEW;
++
++		/* The dump and multicast events share one socket. A queued NEW
++		 * still starts a stream during refresh; a DESTROY never does. */
++		if (!nlmsg_valid_hdr(hdr, sizeof(*gnlh)) ||
++		    NFNL_SUBSYS_ID(hdr->nlmsg_type) != NFNL_SUBSYS_CTNETLINK ||
++		    (!is_new && NFNL_MSG_TYPE(hdr->nlmsg_type) != IPCTNL_MSG_CT_DELETE))
++			continue;
+ 		gnlh = nlmsg_data(hdr);
+ 		orig_pkts = 0;
+ 		orig_bytes = 0;
+@@ -270,14 +279,14 @@
+ 			r.dst_port = 0;
+ 		}
+ 
+-		r.count = htobe64(allow_insert);
++		r.count = htobe64(is_new && (!dump || carry_over));
+ 
+-		if (update_mac)
++		if (is_new)
+ 			update_macaddr(r.family, &r.src_addr.in6);
+ 
+ 		err = lookup_macaddr(r.family, &r.src_addr.in6, &r.src_mac.ea);
+ 
+-		if (update_mac && err == -ENOENT)
++		if (is_new && err == -ENOENT)
+ 			database_insert_delayed(&r);
+ 		else
+ 			database_insert_immediately(&r);
+@@ -288,9 +297,7 @@
+ handle_event(struct uloop_fd *fd, unsigned int ev)
+ {
+ 	struct sockaddr_nl peer;
+-	struct nlmsghdr *hdr;
+ 	unsigned char *msg;
+-	bool is_new;
+ 	int len, batches;
+ 
+ 	database_archive(gdbh);
+@@ -303,9 +310,7 @@
+ 		if (len <= 0)
+ 			break;
+ 
+-		hdr = (struct nlmsghdr *)msg;
+-		is_new = (NFNL_MSG_TYPE(hdr->nlmsg_type) == IPCTNL_MSG_CT_NEW);
+-		parse_event(msg, len, is_new, is_new);
++		parse_event(msg, len, false);
+ 		free(msg);
+ 	}
+ }
+@@ -315,7 +320,7 @@
+ {
+ 	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+ 	bool *allow_insert = arg;
+-	parse_event(hdr, hdr->nlmsg_len, *allow_insert, true);
++	parse_event(hdr, hdr->nlmsg_len, *allow_insert);
+ 	return NL_SKIP;
+ }
+ 

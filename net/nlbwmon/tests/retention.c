@@ -56,6 +56,37 @@ static void exists(int period, bool present)
 	assert(database_validate("media", period, 0) == (present ? 0 : -ENOENT));
 }
 
+static void check_legacy_month(void)
+{
+	struct tm date = { .tm_year = 126, .tm_mon = 2, .tm_mday = 15 };
+	struct record rec = { .family = AF_INET, .count = htobe64(7) };
+
+	instant = mktime(&date);
+	assert(!interval_pton("31", &opt.archive_interval));
+	gdbh = database_init(&opt.archive_interval, false, 3);
+	assert(gdbh && db_timestamp(gdbh->db) == 20260228);
+	assert(!database_insert(gdbh, &rec));
+	/* Older versions used the configured day, even for February. */
+	assert(!database_save(gdbh, "media", 20260231, opt.db.compress));
+	database_free(gdbh);
+	gdbh = database_init(&opt.archive_interval, false, 3);
+	assert(gdbh && !database_load(gdbh, "media", 20260228));
+	assert(db_timestamp(gdbh->db) == 20260228 && db_entries(gdbh->db) == 1);
+	assert(!database_insert(gdbh, &rec) && !database_commit(gdbh));
+	database_free(gdbh);
+	gdbh = database_init(&opt.archive_interval, false, 3);
+	assert(gdbh && !database_load(gdbh, "media", 20260228));
+	assert(be64toh(gdbh->db->records[0].count) == 14);
+	exists(20260231, true);
+	date.tm_mday = 31;
+	instant = mktime(&date);
+	opt.db.generations = 1;
+	assert(database_archive(gdbh) == -ESTALE);
+	assert(!database_cleanup(gdbh));
+	exists(20260231, false);
+	database_free(gdbh);
+}
+
 int main(int argc, char **argv)
 {
 	struct tm date = { .tm_year = 126, .tm_mon = 2, .tm_mday = 1 };
@@ -69,6 +100,7 @@ int main(int argc, char **argv)
 	opt.db.directory = "media";
 	opt.tempdir = "tmp";
 	assert(!mkdir("media", 0700) && !mkdir("tmp", 0700));
+	check_legacy_month();
 	/* A short February used to put the active file at the purge cutoff. */
 	date.tm_mday = 28;
 	instant = mktime(&date);

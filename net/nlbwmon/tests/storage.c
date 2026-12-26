@@ -17,7 +17,7 @@ struct options opt = {
 
 static int period = 20260101;
 
-int interval_timestamp(const struct interval *intv, int offset)
+int __wrap_interval_timestamp(const struct interval *intv, int offset)
 {
 	assert(!offset);
 	return period;

@@ -12,7 +12,26 @@ ${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -I"$src" \
 "$work/calendar"
 
 ${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -I"$src" \
-	"$(dirname "$0")/storage.c" "$src/database.c" -lubox -lz -o "$work/check"
+	"$(dirname "$0")/protocols.c" "$src/protocol.c" -lubox -luci -o "$work/protocols"
+(
+	cd "$work"
+	echo '6 80 HTTP' > external
+	printf "config nlbwmon\n option protocol_database 'external'\n" > original
+	cp original config
+	printf " option protocol_mapping '17 53 DNS\n6 54321 Example service\n'\n" > pending
+	./protocols original
+	cat pending >> config
+	./protocols mapped
+	./protocols explicit
+	cp original config
+	./protocols rollback
+	printf " option protocol_mapping '\n'\n" >> config
+	./protocols empty
+)
+
+${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -I"$src" \
+	"$(dirname "$0")/storage.c" "$src/database.c" "$src/timing.c" \
+	-Wl,--wrap=interval_timestamp -lubox -lz -o "$work/check"
 ${CC:-cc} -D_GNU_SOURCE -std=gnu99 -Wall -ffunction-sections -fdata-sections -I"$src" \
 	"$(dirname "$0")/retention.c" "$src/database.c" "$src/timing.c" -lubox -luci -lz \
 	-Wl,--gc-sections,--wrap=time,--wrap=stat -o "$work/retention"

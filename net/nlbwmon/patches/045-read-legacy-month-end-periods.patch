@@ -1,0 +1,185 @@
+--- a/timing.c
++++ b/timing.c
+@@ -80,6 +80,24 @@
+ 	return date > days ? days : date;
+ }
+ 
++/* Old monthly archives used the configured day even in a short month,
++ * e.g. 20260231. Only alias that exact key and the last day of the month. */
++uint32_t
++interval_period_key(const struct interval *intv, uint32_t timestamp,
++                    enum period_key format)
++{
++	int date = (int32_t)be32toh(intv->value);
++	int day = timestamp % 100;
++	int days;
++
++	if (intv->type != MONTHLY || date < 29 || date > 31 || day < 28)
++		return timestamp;
++	days = days_in_month(timestamp / 10000, timestamp / 100 % 100);
++	if (days < 0 || date <= days || (day != date && day != days))
++		return timestamp;
++	return timestamp - day + (format == PERIOD_LEGACY ? date : days);
++}
++
+ static int
+ interval_timestamp_monthly(const struct interval *intv, int offset)
+ {
+--- a/timing.h
++++ b/timing.h
+@@ -37,5 +37,8 @@
+ void interval_ntop(const struct interval *intv, char *spec, size_t len);
+ 
+ int interval_timestamp(const struct interval *intv, int offset);
++enum period_key { PERIOD_CALENDAR, PERIOD_LEGACY };
++uint32_t interval_period_key(const struct interval *intv, uint32_t timestamp,
++                             enum period_key format);
+ 
+ #endif /* __TIMING_H__ */
+--- a/database.c
++++ b/database.c
+@@ -437,6 +437,34 @@
+ 	return 0;
+ }
+ 
++/* Keep an existing legacy filename and header together, including across
++ * rollback. Never silently choose between two bases for one period. */
++static int
++database_period_path(const char *path, uint32_t *timestamp, char *file, size_t len,
++                     bool *compress)
++{
++	uint32_t calendar = interval_period_key(&opt.archive_interval, *timestamp, PERIOD_CALENDAR);
++	uint32_t legacy = interval_period_key(&opt.archive_interval, *timestamp, PERIOD_LEGACY);
++	bool encoding = *compress;
++	int old, found;
++
++	if (calendar == legacy)
++		return database_path(path, *timestamp, file, len, compress);
++
++	old = database_path(path, legacy, file, len, &encoding);
++	if (old < 0)
++		return old;
++	found = database_path(path, calendar, file, len, compress);
++	if (found < 0)
++		return found;
++	if (found && old)
++		return -EEXIST;
++	if (!old && *timestamp == calendar)
++		return found;
++	*timestamp = legacy;
++	return database_path(path, legacy, file, len, compress);
++}
++
+ int
+ database_save(struct dbhandle *h, const char *path, uint32_t timestamp,
+               bool compress)
+@@ -445,7 +473,7 @@
+ 	char file[PATH_MAX], temp[PATH_MAX], alternate[PATH_MAX];
+ 	int fd = -1, dirfd, err, exists;
+ 
+-	exists = database_path(path, timestamp, file, sizeof(file), &compress);
++	exists = database_period_path(path, &timestamp, file, sizeof(file), &compress);
+ 	if (exists < 0)
+ 		return exists;
+ 	/* A late-mounted database must be merged before publishing live values. */
+@@ -666,7 +694,7 @@
+ 	bool compress = false;
+ 	int err;
+ 
+-	err = database_path(path, timestamp, name, sizeof(name), &compress);
++	err = database_period_path(path, &timestamp, name, sizeof(name), &compress);
+ 	if (err <= 0)
+ 		return err ? err : -ENOENT;
+ 	if (stat(name, &s))
+@@ -765,7 +793,8 @@
+ 		staged->db->timestamp &= ~htobe32(RECOVERY_UNMERGED | RECOVERY_ORIGIN |
+ 		                                  RECOVERY_PROVISIONAL);
+ 	if (staged->db->timestamp)
+-		h->db->timestamp = staged->db->timestamp;
++		h->db->timestamp = htobe32(interval_period_key(&h->db->interval,
++		                           db_timestamp(staged->db), PERIOD_CALENDAR));
+ out:
+ 	if (fd >= 0)
+ 		close(fd);
+@@ -913,7 +942,8 @@
+ 		    (strcmp(name + 8, ".db") && strcmp(name + 8, ".db.gz")))
+ 			continue;
+ 
+-		num = strtoul(name, NULL, 10);
++		num = interval_period_key(&opt.archive_interval, strtoul(name, NULL, 10),
++		                          PERIOD_CALENDAR);
+ 		if (num >= 20000101 && num <= cutoff) {
+ 			struct stat st;
+ 
+--- a/nlbwmon.c
++++ b/nlbwmon.c
+@@ -290,11 +290,11 @@
+ 	uint32_t timestamp;
+ 	uint32_t check_timestamp = 0;
+ 	unsigned long value;
+-	bool check_only = false;
++	bool check_only = false, report_alias = false;
+ 	int optchr, err, i;
+ 	char *e;
+ 
+-	while ((optchr = getopt(argc, argv, "b:i:r:s:o:p:G:I:L:PZV:")) > -1) {
++	while ((optchr = getopt(argc, argv, "b:i:r:s:o:p:G:I:L:PZV:A:")) > -1) {
+ 		switch (optchr) {
+ 		case 'b':
+ 			opt.netlink_buffer_size = (int)strtol(optarg, &e, 0);
+@@ -376,6 +376,8 @@
+ 			break;
+ 
+ 		case 'V':
++		case 'A':
++			report_alias = optchr == 'A';
+ 			errno = 0;
+ 			value = strtoul(optarg, &e, 10);
+ 			if (optarg[0] < '0' || optarg[0] > '9' || *e ||
+@@ -400,8 +402,8 @@
+ 
+ 	/* Validate an archive without starting an owner or changing stored data. */
+ 	if (check_only) {
+-		if (check_timestamp >= 20000101 &&
+-		    check_timestamp <= database_retention_cutoff()) {
++		timestamp = interval_period_key(&opt.archive_interval, check_timestamp, PERIOD_CALENDAR);
++		if (timestamp >= 20000101 && timestamp <= database_retention_cutoff()) {
+ 			fprintf(stderr, "Database period %u is outside retention\n",
+ 			        check_timestamp);
+ 			return 2;
+@@ -409,12 +411,22 @@
+ 		/* Historical queries read without a limit. The current or a
+ 		 * future period must fit in the active counter table at startup. */
+ 		err = database_validate(opt.db.directory, check_timestamp,
+-		                        check_timestamp < interval_timestamp(&opt.archive_interval, 0)
++		                        timestamp < interval_timestamp(&opt.archive_interval, 0)
+ 		                        ? 0 : opt.db.limit);
+-		if (err)
++		if (err) {
+ 			fprintf(stderr, "Unable to validate database %u: %s\n",
+ 			        check_timestamp, strerror(-err));
+-		return err ? 1 : 0;
++			return 1;
++		}
++		/* Restore must replace both spellings of a short month's last
++		 * day. Keep -V silent for existing backup scripts. */
++		if (report_alias) {
++			if (timestamp == check_timestamp)
++				timestamp = interval_period_key(&opt.archive_interval, timestamp, PERIOD_LEGACY);
++			if (printf("%08u\n", timestamp) < 0 || fflush(stdout))
++				return 1;
++		}
++		return 0;
+ 	}
+ 
+ 	uloop_init();
+--- a/socket.c
++++ b/socket.c
+@@ -140,6 +140,7 @@
+ 	while (n > 0) {
+ 		uint32_t timestamp = strtoul(files[--n]->d_name, NULL, 10);
+ 		free(files[n]);
++		timestamp = interval_period_key(&opt.archive_interval, timestamp, PERIOD_CALENDAR);
+ 		if (err || timestamp >= last || timestamp <= cutoff || timestamp < 20000101)
+ 			continue;
+ 		last = timestamp;

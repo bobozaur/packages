@@ -64,7 +64,7 @@ parse_config() {
 	. /lib/functions/network.sh
 
 	local cfg="$1"
-	local dir
+	local dir protocols
 
 	config_get dir "$cfg" database_directory /var/lib/nlbwmon
 
@@ -73,7 +73,10 @@ parse_config() {
 	add_option "$cfg" -b netlink_buffer_size 524288
 	add_option "$cfg" -i commit_interval 24h
 	add_option "$cfg" -r refresh_interval 30s
-	add_option "$cfg" -p protocol_database /usr/share/nlbwmon/protocols
+	# Both nlbw and the daemon read the committed protocol settings. A
+	# mapping-only edit must also change the procd instance on reload.
+	config_get protocols "$cfg" protocol_database /usr/share/nlbwmon/protocols
+	procd_set_param file /etc/config/nlbwmon "$protocols"
 	add_option "$cfg" -G database_generations 10
 	add_option "$cfg" -I database_interval 1
 	add_option "$cfg" -L database_limit 10000
